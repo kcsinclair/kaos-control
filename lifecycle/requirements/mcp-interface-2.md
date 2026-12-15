@@ -1,7 +1,7 @@
 ---
 title: Model Context Protocol (MCP) Interface for kaos-control
 type: requirement
-status: blocked
+status: draft
 lineage: mcp-interface
 created: "2026-12-16T14:00:00Z"
 priority: high
@@ -209,7 +209,3 @@ The requirements strictly align with the architecture baseline defined in `lifec
 - [ ] When all questions on a blocked artifact are answered via `answer_question`, the section header renames to `## Resolved Questions` and the artifact status unblocks to `draft`.
 - [ ] Writing tools log an audit entry containing caller identity, tool name, arguments, and outcome.
 - [ ] Integration test suite covers stdio framing, tool validation, role enforcement, and resource retrieval.
-
-## Open Questions
-
-None. The scope builds directly on existing CLI, API, sandboxing, and workflow mechanics.

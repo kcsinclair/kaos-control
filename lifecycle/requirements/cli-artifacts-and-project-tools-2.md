@@ -1,7 +1,7 @@
 ---
 title: CLI Commands for Artifacts, Questions, Releases and Project Health
 type: requirement
-status: blocked
+status: draft
 lineage: cli-artifacts-and-project-tools
 created: "2026-12-16T12:00:00Z"
 priority: normal
@@ -205,7 +205,3 @@ The architecture summary and existing ADRs mandate:
 - [ ] Authentication and identity resolution match [[kaos-control-devops-cli]], properly supporting `--token`, `KAOS_CONTROL_TOKEN`, and `linux_user` configuration mappings.
 - [ ] All commands return code `0` on success, `1` on operation error, `2` on syntax error, `3` on identity failure, and `4` on role/workflow forbidden.
 - [ ] `make lint` and `make test-unit` pass cleanly across all backend packages.
-
-## Open Questions
-
-None. All scope and interaction patterns are concrete and consistent with the established CLI and HTTP API architectures.

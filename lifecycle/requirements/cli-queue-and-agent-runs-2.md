@@ -1,7 +1,7 @@
 ---
 title: CLI Commands for Queue Management and Agent Runs
 type: requirement
-status: blocked
+status: draft
 lineage: cli-queue-and-agent-runs
 created: "2026-12-16T14:30:00Z"
 priority: normal
@@ -217,7 +217,3 @@ The architecture summary and existing ADRs mandate:
 - [ ] All subcommands support `--json` emitting clean, parseable JSON to `stdout`.
 - [ ] Exit codes `0`, `1`, `2`, `3`, `4` conform to specification.
 - [ ] `make lint` and `make test-unit` pass cleanly.
-
-## Open Questions
-
-None. All interfaces and requirements align with the existing daemon API and CLI architecture.
