@@ -10,6 +10,7 @@ labels:
     - workflow
     - queue
     - artefacts
+release: KC-Release6
 ---
 
 # Definition of done for agent runs

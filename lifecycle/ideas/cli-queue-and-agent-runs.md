@@ -10,6 +10,7 @@ labels:
     - agent
     - tooling
     - go
+release: KC-Release6
 ---
 
 # kaos-control CLI for the queue and agent runs
@@ -50,7 +51,7 @@ Add `queue` and `agents` subcommand groups to the `kaos-control` CLI, alongside 
 
 ## Thoughts
 
-- **Same rules as the UI and API.** Use the Linux-user-to-kaos-control-user mapping from the devops CLI (`linux_user` in the project config) and the same role checks. The CLI must not be a back door. Ideally it calls the daemon's HTTP API, so that all checks live in one place, and falls back to a token for scripted use.
+- **Same rules as the UI and API.** Use the existing `linux_user` mapping (the Linux user to kaos-control user mapping that the devops CLI already uses) and the same role checks. The CLI must not be a back door. Ideally it calls the daemon's HTTP API, so that all checks live in one place, and falls back to a token for scripted use.
 - **Output for people and scripts.** A readable table by default and `--json` for scripts, matching the devops CLI.
 - **Agent-friendly.** A project's AGENTS.md could then tell coding agents: "to queue work, use `kaos-control queue add`", rather than leaving them to find their own way in.
 - **Shows the queue display bug.** In the same session, `queue.db` still listed the kaos-pipe frontend job as `failed` (rate limit) after a later run of the same plan had finished successfully. A `queue list` next to `agents runs` would make mismatches like that easy to spot. They may need a separate defect.
