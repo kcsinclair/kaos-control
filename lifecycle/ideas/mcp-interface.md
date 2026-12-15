@@ -1,7 +1,7 @@
 ---
 title: MCP interface for kaos-control
 type: idea
-status: approved
+status: clarifying
 lineage: mcp-interface
 created: "2026-12-16T09:00:00+10:00"
 priority: high
