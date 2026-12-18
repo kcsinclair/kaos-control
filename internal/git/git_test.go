@@ -4,7 +4,9 @@ package git
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -80,5 +82,150 @@ func TestCommitsSince_FindsCommitAfterCutoff(t *testing.T) {
 	}
 	if commits[0].Message != "commit a.txt" {
 		t.Errorf("unexpected commit message %q", commits[0].Message)
+	}
+}
+
+func runGitCLI(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+}
+
+// TestRepo_RecoversAfterRepackAndGC reproduces the end-of-run "git status
+// failed: object not found" defect: a long-lived *Repo caches packfile indexes
+// in go-git's filesystem ObjectStorage; when git gc / git repack -ad replaces
+// packfiles and prunes loose objects behind the handle's back, subsequent
+// ModifiedFiles, AddAndCommit, Status, Log, and CommitsSince calls must
+// transparently reopen the repo and succeed.
+func TestRepo_RecoversAfterRepackAndGC(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git CLI not found in PATH")
+	}
+
+	dir := t.TempDir()
+	runGitCLI(t, dir, "init")
+
+	// Seed an initial commit and pack it so go-git's ObjectStorage builds an
+	// initial pack index when warmed up.
+	if err := os.WriteFile(filepath.Join(dir, "seed.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCLI(t, dir, "add", "seed.txt")
+	runGitCLI(t, dir, "commit", "-m", "initial seed")
+	runGitCLI(t, dir, "repack", "-ad")
+
+	// Open the long-lived handle (like project.Open does) and a raw go-git
+	// control handle to confirm the test genuinely triggers the stale cache.
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	rawStale, err := gogit.PlainOpen(dir)
+	if err != nil {
+		t.Fatalf("PlainOpen control: %v", err)
+	}
+
+	// Warm up both handles' packfile index caches.
+	if _, err := repo.Status(); err != nil {
+		t.Fatalf("initial Status: %v", err)
+	}
+	if wt, err := rawStale.Worktree(); err != nil {
+		t.Fatalf("control Worktree: %v", err)
+	} else if _, err := wt.Status(); err != nil {
+		t.Fatalf("control initial Status: %v", err)
+	}
+
+	// Now create a new commit via the git CLI and repack + gc + write a
+	// multi-pack-index behind the open handles' backs, deleting the old pack
+	// and loose objects.
+	beforeCommit := time.Now().Add(-time.Second)
+	if err := os.WriteFile(filepath.Join(dir, "seed.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "extra.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCLI(t, dir, "add", "seed.txt", "extra.txt")
+	runGitCLI(t, dir, "commit", "-m", "external commit")
+	runGitCLI(t, dir, "repack", "-ad")
+	runGitCLI(t, dir, "gc", "--prune=now")
+	// multi-pack-index is supported on modern git; ignore error on ancient git.
+	_ = exec.Command("git", "-C", dir, "multi-pack-index", "write").Run()
+
+	// Modify a tracked file and add a new untracked file (simulating an agent
+	// run editing the target artifact and writing a new file).
+	if err := os.WriteFile(filepath.Join(dir, "seed.txt"), []byte("v3-agent\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "output.txt"), []byte("agent output\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Confirm the raw go-git handle actually fails after the repack — proving
+	// our test exercises the real stale-packfile bug.
+	if wt, err := rawStale.Worktree(); err == nil {
+		if _, err := wt.Status(); err == nil {
+			t.Fatalf("expected raw stale go-git handle to fail after repack, but wt.Status() succeeded")
+		}
+	}
+
+	// 1. ModifiedFiles must recover and report both changed files.
+	files, err := repo.ModifiedFiles(nil)
+	if err != nil {
+		t.Fatalf("ModifiedFiles after repack failed: %v", err)
+	}
+	if !slices.Contains(files, "seed.txt") || !slices.Contains(files, "output.txt") {
+		t.Fatalf("ModifiedFiles = %v, want seed.txt and output.txt", files)
+	}
+
+	// 2. Repack again right before AddAndCommit so AddAndCommit's own retry
+	// path is also exercised directly.
+	runGitCLI(t, dir, "repack", "-ad")
+
+	sha, err := repo.AddAndCommit([]string{"seed.txt", "output.txt"}, "agent(backend-developer): run test [done]", "Agent", "agent@example.com")
+	if err != nil {
+		t.Fatalf("AddAndCommit after repack failed: %v", err)
+	}
+	if sha == "" {
+		t.Fatal("AddAndCommit returned empty SHA")
+	}
+
+	// 3. Repack again and verify Status, Log, and CommitsSince all recover too.
+	runGitCLI(t, dir, "gc", "--prune=now")
+
+	summary, err := repo.Status()
+	if err != nil {
+		t.Fatalf("Status after repack failed: %v", err)
+	}
+	if summary.Dirty {
+		t.Errorf("expected clean working tree after AddAndCommit, got Dirty=true")
+	}
+	if summary.HeadMessage != "agent(backend-developer): run test [done]" {
+		t.Errorf("HeadMessage = %q, want agent commit message", summary.HeadMessage)
+	}
+
+	commits, err := repo.Log("seed.txt", 10)
+	if err != nil {
+		t.Fatalf("Log after repack failed: %v", err)
+	}
+	if len(commits) < 3 {
+		t.Errorf("expected at least 3 commits in Log(seed.txt), got %d", len(commits))
+	}
+
+	recent, err := repo.CommitsSince(beforeCommit)
+	if err != nil {
+		t.Fatalf("CommitsSince after repack failed: %v", err)
+	}
+	if len(recent) < 2 {
+		t.Errorf("expected at least 2 commits since beforeCommit, got %d", len(recent))
 	}
 }

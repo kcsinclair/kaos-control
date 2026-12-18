@@ -6,22 +6,76 @@ package git
 import (
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	gogit "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
 )
 
 // ErrNotARepo is returned when the path is not a git repository.
 var ErrNotARepo = errors.New("not a git repository")
 
 // Repo wraps a go-git repository for kaos-control operations.
+//
+// go-git's filesystem ObjectStorage caches the .git/objects/pack index in
+// memory for the lifetime of a *gogit.Repository and is not safe for
+// concurrent use. When git gc, git repack, or git maintenance replaces pack
+// files on disk while the daemon is running, lookups on the long-lived handle
+// fail with plumbing.ErrObjectNotFound or os.ErrNotExist. Repo serialises
+// access with mu and transparently re-opens the repository on stale pack/object
+// errors before retrying once.
 type Repo struct {
+	mu   sync.Mutex
 	r    *gogit.Repository
 	root string
+}
+
+// isStalePackErr reports whether err looks like a stale go-git object/pack
+// cache error caused by an external git gc, git repack, or multi-pack-index
+// update replacing pack files behind the open handle's back.
+func isStalePackErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, plumbing.ErrObjectNotFound) ||
+		errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, dotgit.ErrPackfileNotFound)
+}
+
+// reopenLocked replaces repo.r with a freshly opened go-git handle.
+// Caller must hold repo.mu.
+func (repo *Repo) reopenLocked() error {
+	r, err := gogit.PlainOpen(repo.root)
+	if err != nil {
+		return fmt.Errorf("reopening git repo at %s: %w", repo.root, err)
+	}
+	repo.r = r
+	return nil
+}
+
+// withRetry runs fn under repo.mu. If fn fails with a stale pack/object error,
+// it re-opens the repository with gogit.PlainOpen and retries fn once.
+func (repo *Repo) withRetry(fn func(r *gogit.Repository) error) error {
+	repo.mu.Lock()
+	defer repo.mu.Unlock()
+
+	err := fn(repo.r)
+	if err == nil || !isStalePackErr(err) {
+		return err
+	}
+	if reopenErr := repo.reopenLocked(); reopenErr != nil {
+		return fmt.Errorf("%w (reopen failed: %v)", err, reopenErr)
+	}
+	slog.Info("git: reopened repository after stale pack/object error", "root", repo.root, "err", err)
+	return fn(repo.r)
 }
 
 // CommitInfo is a summary of one git commit.
@@ -52,89 +106,120 @@ func IsRepo(path string) bool {
 
 // CurrentBranch returns the short name of the currently checked-out branch.
 func (repo *Repo) CurrentBranch() (string, error) {
-	ref, err := repo.r.Head()
-	if err != nil {
-		return "", fmt.Errorf("reading HEAD: %w", err)
-	}
-	return ref.Name().Short(), nil
+	var branch string
+	err := repo.withRetry(func(r *gogit.Repository) error {
+		ref, err := r.Head()
+		if err != nil {
+			return fmt.Errorf("reading HEAD: %w", err)
+		}
+		branch = ref.Name().Short()
+		return nil
+	})
+	return branch, err
+}
+
+func branchExists(r *gogit.Repository, name string) bool {
+	_, err := r.Reference(plumbing.NewBranchReferenceName(name), false)
+	return err == nil
 }
 
 // BranchExists returns true if the named branch ref exists.
 func (repo *Repo) BranchExists(name string) bool {
-	_, err := repo.r.Reference(plumbing.NewBranchReferenceName(name), false)
-	return err == nil
+	var exists bool
+	_ = repo.withRetry(func(r *gogit.Repository) error {
+		exists = branchExists(r, name)
+		return nil
+	})
+	return exists
 }
 
 // EnsureBranch creates a branch pointing at HEAD if it does not already exist.
 // It does not switch to the branch (worktree is unaffected).
 func (repo *Repo) EnsureBranch(name string) error {
-	if repo.BranchExists(name) {
+	return repo.withRetry(func(r *gogit.Repository) error {
+		if branchExists(r, name) {
+			return nil
+		}
+		head, err := r.Head()
+		if err != nil {
+			return fmt.Errorf("reading HEAD to create branch: %w", err)
+		}
+		ref := plumbing.NewHashReference(plumbing.NewBranchReferenceName(name), head.Hash())
+		if err := r.Storer.SetReference(ref); err != nil {
+			return fmt.Errorf("creating branch %q: %w", name, err)
+		}
 		return nil
-	}
-	head, err := repo.r.Head()
-	if err != nil {
-		return fmt.Errorf("reading HEAD to create branch: %w", err)
-	}
-	ref := plumbing.NewHashReference(plumbing.NewBranchReferenceName(name), head.Hash())
-	if err := repo.r.Storer.SetReference(ref); err != nil {
-		return fmt.Errorf("creating branch %q: %w", name, err)
-	}
-	return nil
+	})
 }
 
 // AddAndCommit stages the given project-relative paths and creates a commit.
 // A Co-Authored-By trailer is appended to every commit message.
 func (repo *Repo) AddAndCommit(relPaths []string, msg, authorName, authorEmail string) (string, error) {
-	wt, err := repo.r.Worktree()
-	if err != nil {
-		return "", fmt.Errorf("getting worktree: %w", err)
-	}
-
-	for _, p := range relPaths {
-		if _, err := wt.Add(p); err != nil {
-			return "", fmt.Errorf("staging %s: %w", p, err)
+	var sha string
+	err := repo.withRetry(func(r *gogit.Repository) error {
+		wt, err := r.Worktree()
+		if err != nil {
+			return fmt.Errorf("getting worktree: %w", err)
 		}
-	}
 
-	fullMsg := msg + "\n\nCo-Authored-By: kaos-control <noreply@kaos-control.local>"
-	hash, err := wt.Commit(fullMsg, &gogit.CommitOptions{
-		Author: &object.Signature{
-			Name:  authorName,
-			Email: authorEmail,
-			When:  time.Now(),
-		},
+		for _, p := range relPaths {
+			if _, err := wt.Add(p); err != nil {
+				return fmt.Errorf("staging %s: %w", p, err)
+			}
+		}
+
+		fullMsg := msg + "\n\nCo-Authored-By: kaos-control <noreply@kaos-control.local>"
+		hash, err := wt.Commit(fullMsg, &gogit.CommitOptions{
+			Author: &object.Signature{
+				Name:  authorName,
+				Email: authorEmail,
+				When:  time.Now(),
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("committing: %w", err)
+		}
+		sha = hash.String()
+		return nil
 	})
-	if err != nil {
-		return "", fmt.Errorf("committing: %w", err)
-	}
-	return hash.String(), nil
+	return sha, err
 }
 
 // Log returns up to limit commits that touched relPath (relative to repo root).
 func (repo *Repo) Log(relPath string, limit int) ([]*CommitInfo, error) {
-	iter, err := repo.r.Log(&gogit.LogOptions{
-		FileName: &relPath,
-		Order:    gogit.LogOrderCommitterTime,
+	var out []*CommitInfo
+	err := repo.withRetry(func(r *gogit.Repository) error {
+		out = nil
+		iter, err := r.Log(&gogit.LogOptions{
+			FileName: &relPath,
+			Order:    gogit.LogOrderCommitterTime,
+		})
+		if err != nil {
+			return fmt.Errorf("git log: %w", err)
+		}
+		defer iter.Close()
+
+		for i := 0; i < limit; i++ {
+			c, err := iter.Next()
+			if err != nil {
+				if !errors.Is(err, io.EOF) && isStalePackErr(err) {
+					return fmt.Errorf("git log: %w", err)
+				}
+				break
+			}
+			// Trim to first line for the summary.
+			summary := strings.SplitN(c.Message, "\n", 2)[0]
+			out = append(out, &CommitInfo{
+				SHA:     c.Hash.String(),
+				Message: summary,
+				Author:  c.Author.Name,
+				When:    c.Author.When,
+			})
+		}
+		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("git log: %w", err)
-	}
-	defer iter.Close()
-
-	var out []*CommitInfo
-	for i := 0; i < limit; i++ {
-		c, err := iter.Next()
-		if err != nil {
-			break
-		}
-		// Trim to first line for the summary.
-		summary := strings.SplitN(c.Message, "\n", 2)[0]
-		out = append(out, &CommitInfo{
-			SHA:     c.Hash.String(),
-			Message: summary,
-			Author:  c.Author.Name,
-			When:    c.Author.When,
-		})
+		return nil, err
 	}
 	return out, nil
 }
@@ -158,25 +243,35 @@ func (repo *Repo) FirstCommitDate(relPath string) (time.Time, error) {
 		return t, nil
 	}
 
-	iter, err := repo.r.Log(&gogit.LogOptions{
-		FileName: &relPath,
-		Order:    gogit.LogOrderCommitterTime,
+	var oldest time.Time
+	err := repo.withRetry(func(r *gogit.Repository) error {
+		oldest = time.Time{}
+		iter, err := r.Log(&gogit.LogOptions{
+			FileName: &relPath,
+			Order:    gogit.LogOrderCommitterTime,
+		})
+		if err != nil {
+			return fmt.Errorf("git log %s: %w", relPath, err)
+		}
+		defer iter.Close()
+
+		for {
+			c, err := iter.Next()
+			if err != nil {
+				if !errors.Is(err, io.EOF) && isStalePackErr(err) {
+					return fmt.Errorf("git log %s: %w", relPath, err)
+				}
+				break
+			}
+			oldest = c.Author.When
+		}
+		if oldest.IsZero() {
+			return fmt.Errorf("no commits found for %s", relPath)
+		}
+		return nil
 	})
 	if err != nil {
-		return time.Time{}, fmt.Errorf("git log %s: %w", relPath, err)
-	}
-	defer iter.Close()
-
-	var oldest time.Time
-	for {
-		c, err := iter.Next()
-		if err != nil {
-			break
-		}
-		oldest = c.Author.When
-	}
-	if oldest.IsZero() {
-		return time.Time{}, fmt.Errorf("no commits found for %s", relPath)
+		return time.Time{}, err
 	}
 	return oldest, nil
 }
@@ -189,32 +284,42 @@ func (repo *Repo) FirstCommitDate(relPath string) (time.Time, error) {
 // work. Walking stops at the first commit older than since, which is safe
 // for the linear, mostly-append-only history kaos-control produces.
 func (repo *Repo) CommitsSince(since time.Time) ([]*CommitInfo, error) {
-	ref, err := repo.r.Head()
-	if err != nil {
-		return nil, fmt.Errorf("reading HEAD: %w", err)
-	}
-	iter, err := repo.r.Log(&gogit.LogOptions{From: ref.Hash(), Order: gogit.LogOrderCommitterTime})
-	if err != nil {
-		return nil, fmt.Errorf("git log: %w", err)
-	}
-	defer iter.Close()
-
 	var out []*CommitInfo
-	for {
-		c, err := iter.Next()
+	err := repo.withRetry(func(r *gogit.Repository) error {
+		out = nil
+		ref, err := r.Head()
 		if err != nil {
-			break
+			return fmt.Errorf("reading HEAD: %w", err)
 		}
-		if c.Author.When.Before(since) {
-			break
+		iter, err := r.Log(&gogit.LogOptions{From: ref.Hash(), Order: gogit.LogOrderCommitterTime})
+		if err != nil {
+			return fmt.Errorf("git log: %w", err)
 		}
-		summary := strings.SplitN(c.Message, "\n", 2)[0]
-		out = append(out, &CommitInfo{
-			SHA:     c.Hash.String(),
-			Message: summary,
-			Author:  c.Author.Name,
-			When:    c.Author.When,
-		})
+		defer iter.Close()
+
+		for {
+			c, err := iter.Next()
+			if err != nil {
+				if !errors.Is(err, io.EOF) && isStalePackErr(err) {
+					return fmt.Errorf("git log: %w", err)
+				}
+				break
+			}
+			if c.Author.When.Before(since) {
+				break
+			}
+			summary := strings.SplitN(c.Message, "\n", 2)[0]
+			out = append(out, &CommitInfo{
+				SHA:     c.Hash.String(),
+				Message: summary,
+				Author:  c.Author.Name,
+				When:    c.Author.When,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -242,29 +347,36 @@ func (repo *Repo) firstCommitDateNative(relPath string) (time.Time, error) {
 // in the working tree but not yet committed. If allowedPaths is non-empty, only
 // files whose path starts with one of those prefixes are included.
 func (repo *Repo) ModifiedFiles(allowedPaths []string) ([]string, error) {
-	wt, err := repo.r.Worktree()
-	if err != nil {
-		return nil, fmt.Errorf("getting worktree: %w", err)
-	}
-	status, err := wt.Status()
-	if err != nil {
-		return nil, fmt.Errorf("git status: %w", err)
-	}
 	var out []string
-	for path, s := range status {
-		if s.Worktree != gogit.Untracked && s.Worktree != gogit.Modified && s.Worktree != gogit.Added {
-			continue
+	err := repo.withRetry(func(r *gogit.Repository) error {
+		out = nil
+		wt, err := r.Worktree()
+		if err != nil {
+			return fmt.Errorf("getting worktree: %w", err)
 		}
-		if len(allowedPaths) == 0 {
-			out = append(out, path)
-			continue
+		status, err := wt.Status()
+		if err != nil {
+			return fmt.Errorf("git status: %w", err)
 		}
-		for _, ap := range allowedPaths {
-			if strings.HasPrefix(path, ap) {
+		for path, s := range status {
+			if s.Worktree != gogit.Untracked && s.Worktree != gogit.Modified && s.Worktree != gogit.Added {
+				continue
+			}
+			if len(allowedPaths) == 0 {
 				out = append(out, path)
-				break
+				continue
+			}
+			for _, ap := range allowedPaths {
+				if strings.HasPrefix(path, ap) {
+					out = append(out, path)
+					break
+				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -282,56 +394,66 @@ type StatusSummary struct {
 // Status returns a StatusSummary describing the current working-tree state.
 // It does not walk commit history, so it completes in O(1) commit operations.
 func (repo *Repo) Status() (*StatusSummary, error) {
-	ref, err := repo.r.Head()
-	if err != nil {
-		return nil, fmt.Errorf("reading HEAD: %w", err)
-	}
-
-	commit, err := repo.r.CommitObject(ref.Hash())
-	if err != nil {
-		return nil, fmt.Errorf("resolving HEAD commit: %w", err)
-	}
-
-	sha := ref.Hash().String()
-	if len(sha) > 7 {
-		sha = sha[:7]
-	}
-
-	msg := commit.Message
-	if i := strings.Index(msg, "\n"); i >= 0 {
-		msg = msg[:i]
-	}
-
-	wt, err := repo.r.Worktree()
-	if err != nil {
-		return nil, fmt.Errorf("getting worktree: %w", err)
-	}
-	wtStatus, err := wt.Status()
-	if err != nil {
-		return nil, fmt.Errorf("git status: %w", err)
-	}
-
-	dirty := false
-	for _, s := range wtStatus {
-		if s.Worktree != gogit.Unmodified || s.Staging != gogit.Unmodified {
-			dirty = true
-			break
+	var summary *StatusSummary
+	err := repo.withRetry(func(r *gogit.Repository) error {
+		ref, err := r.Head()
+		if err != nil {
+			return fmt.Errorf("reading HEAD: %w", err)
 		}
-	}
 
-	return &StatusSummary{
-		Branch:      ref.Name().Short(),
-		Dirty:       dirty,
-		HeadSHA:     sha,
-		HeadMessage: msg,
-		HeadAuthor:  commit.Author.Name,
-		HeadWhen:    commit.Author.When.Format(time.RFC3339),
-	}, nil
+		commit, err := r.CommitObject(ref.Hash())
+		if err != nil {
+			return fmt.Errorf("resolving HEAD commit: %w", err)
+		}
+
+		sha := ref.Hash().String()
+		if len(sha) > 7 {
+			sha = sha[:7]
+		}
+
+		msg := commit.Message
+		if i := strings.Index(msg, "\n"); i >= 0 {
+			msg = msg[:i]
+		}
+
+		wt, err := r.Worktree()
+		if err != nil {
+			return fmt.Errorf("getting worktree: %w", err)
+		}
+		wtStatus, err := wt.Status()
+		if err != nil {
+			return fmt.Errorf("git status: %w", err)
+		}
+
+		dirty := false
+		for _, s := range wtStatus {
+			if s.Worktree != gogit.Unmodified || s.Staging != gogit.Unmodified {
+				dirty = true
+				break
+			}
+		}
+
+		summary = &StatusSummary{
+			Branch:      ref.Name().Short(),
+			Dirty:       dirty,
+			HeadSHA:     sha,
+			HeadMessage: msg,
+			HeadAuthor:  commit.Author.Name,
+			HeadWhen:    commit.Author.When.Format(time.RFC3339),
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return summary, nil
 }
 
 // ResolveIdentity returns the author name/email to use for commits.
 // Falls back to defaults when the git config has no user identity set.
 func (repo *Repo) ResolveIdentity() (name, email string) {
+	repo.mu.Lock()
+	defer repo.mu.Unlock()
 	cfg, err := repo.r.Config()
 	if err == nil && cfg.User.Name != "" {
 		return cfg.User.Name, cfg.User.Email
