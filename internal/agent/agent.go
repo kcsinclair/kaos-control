@@ -844,7 +844,10 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 		} else if m.git != nil {
 			authorName, authorEmail := m.git.ResolveIdentity()
 			msg := fmt.Sprintf("status(%s): %s → %s [run:%s]", lineage, prevStatus, ag.ActiveStatus, runID)
-			_, _ = m.git.AddAndCommit([]string{targetPath}, msg, authorName, authorEmail)
+			if _, commitErr := m.git.AddAndCommit([]string{targetPath}, msg, authorName, authorEmail); commitErr != nil {
+				slog.Error("agent: committing active status failed",
+					"run_id", runID, "target", targetPath, "status", ag.ActiveStatus, "err", commitErr)
+			}
 		}
 	}
 
@@ -1317,10 +1320,19 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 	// denied tool calls, in which case we skip auto-commit (FR15). Git-visible
 	// changes are unioned into `produced` so anything the agent generated
 	// indirectly (e.g. via a Bash command) is also recorded.
+	//
+	// If git status or commit still fails (even after kgit.Repo reopens and
+	// retries on stale packfiles), record the failure on the run row, broadcast
+	// payload, and feed event rather than silently dropping the commit.
+	var gitErr error
+	var gitOp string
 	if m.git != nil && !hasDenials {
 		files, err := m.git.ModifiedFiles(run.AllowedPaths)
 		if err != nil {
-			slog.Warn("agent: git status failed", "run_id", run.RunID, "err", err)
+			gitOp = "status"
+			gitErr = err
+			slog.Error("agent: git status failed; run changes left uncommitted",
+				"run_id", run.RunID, "agent", run.AgentName, "err", err)
 		} else if len(files) > 0 {
 			produced = unionStrings(produced, files)
 
@@ -1353,7 +1365,10 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 
 			commitMsg := fmt.Sprintf("agent(%s): run %s [%s]", run.AgentName, run.RunID, status)
 			if _, commitErr := m.git.AddAndCommit(files, commitMsg, run.GitIdentity.Name, run.GitIdentity.Email); commitErr != nil {
-				slog.Warn("agent: commit failed", "run_id", run.RunID, "err", commitErr)
+				gitOp = "commit"
+				gitErr = commitErr
+				slog.Error("agent: git commit failed; run changes left uncommitted",
+					"run_id", run.RunID, "agent", run.AgentName, "files", files, "err", commitErr)
 			} else {
 				// Only re-index lifecycle markdown — code files committed by
 				// developer agents are not artifacts.
@@ -1433,6 +1448,21 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 	if failureReason != "" {
 		row.FailureReason = &failureReason
 		row.Remediation = remediation
+	}
+	if gitErr != nil {
+		maskedGitErr := maskSecretsInText(gitErr.Error())
+		if row.ErrorDetails == nil {
+			row.ErrorDetails = make(map[string]any)
+		}
+		row.ErrorDetails["git_operation"] = gitOp
+		row.ErrorDetails["git_error"] = maskedGitErr
+		row.ErrorDetails["uncommitted_changes"] = true
+		if _, exists := row.ErrorDetails["message"]; !exists {
+			row.ErrorDetails["message"] = fmt.Sprintf("git %s failed; run changes were left uncommitted: %s", gitOp, maskedGitErr)
+		}
+		row.Remediation = append(row.Remediation,
+			fmt.Sprintf("The run's changes were left uncommitted because git %s failed (%s). Inspect `git status` in the project directory and commit or revert them manually.", gitOp, maskedGitErr),
+		)
 	}
 	_ = m.idx.UpdateAgentRun(row)
 
@@ -1515,12 +1545,16 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 	}
 	if failureReason != "" {
 		failedPayload["failure_reason"] = failureReason
-		if len(row.Remediation) > 0 {
-			failedPayload["remediation"] = row.Remediation
-		}
-		if len(row.ErrorDetails) > 0 {
-			failedPayload["error_details"] = row.ErrorDetails
-		}
+	}
+	if len(row.Remediation) > 0 {
+		failedPayload["remediation"] = row.Remediation
+	}
+	if len(row.ErrorDetails) > 0 {
+		failedPayload["error_details"] = row.ErrorDetails
+	}
+	if gitErr != nil {
+		failedPayload["git_error"] = maskSecretsInText(gitErr.Error())
+		failedPayload["uncommitted_changes"] = true
 	}
 	m.hub.Broadcast(hub.Event{
 		Type:    eventType,
@@ -1531,6 +1565,9 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 	{
 		runIDCopy := run.RunID
 		summary := fmt.Sprintf("Agent %s finished with status %s; produced %d artifact(s)", run.AgentName, status, len(produced))
+		if gitErr != nil {
+			summary += fmt.Sprintf(" — uncommitted changes (git %s failed: %s)", gitOp, maskSecretsInText(gitErr.Error()))
+		}
 		feedEvent := &index.EventRow{
 			EventType: feedEventType,
 			Timestamp: time.Now().Unix(),
