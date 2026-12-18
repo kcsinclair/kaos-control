@@ -90,6 +90,11 @@ type AppAgentConfig struct {
 	// multi-gigabyte weights on the first request; this timeout is dedicated
 	// to that wait and is independent of the per-run timeout_minutes. Default: 60.
 	ModelLoadingTimeoutSeconds int `yaml:"model_loading_timeout_seconds,omitempty"`
+
+	// PostResultGraceSeconds bounds how long the agent supervisor waits for a
+	// CLI subprocess to exit after emitting its terminal result event before
+	// terminating it and recording failure_reason="post_result_hang". Default: 10.
+	PostResultGraceSeconds int `yaml:"post_result_grace_seconds,omitempty"`
 }
 
 func defaultApp() App {
@@ -111,6 +116,7 @@ func defaultApp() App {
 			InitEventTimeoutSeconds:    10,
 			RequireBypassPermissions:   &requireBypass,
 			ModelLoadingTimeoutSeconds: 60,
+			PostResultGraceSeconds:     10,
 		},
 	}
 }
@@ -284,6 +290,9 @@ func validateApp(cfg *App) error {
 	}
 	if cfg.Agent.ModelLoadingTimeoutSeconds <= 0 {
 		cfg.Agent.ModelLoadingTimeoutSeconds = 60
+	}
+	if cfg.Agent.PostResultGraceSeconds <= 0 {
+		cfg.Agent.PostResultGraceSeconds = 10
 	}
 
 	seenOllama := make(map[string]bool, len(cfg.OllamaInstances))

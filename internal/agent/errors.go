@@ -28,6 +28,7 @@ const (
 	FailureReasonAuthError            = "auth_error"
 	FailureReasonTimeout              = "timeout"
 	FailureReasonInsufficientCredits  = "insufficient_credits"
+	FailureReasonPostResultHang       = "post_result_hang"
 )
 
 // ErrMaxIterationsReached indicates the openai-compatible driver hit its
@@ -107,6 +108,11 @@ var (
 	runTimeoutRemediation = []string{
 		"The run exceeded its configured timeout_minutes.",
 		"Increase 'timeout_minutes' on this agent's config, or check whether the provider is unusually slow/overloaded.",
+	}
+	postResultHangRemediation = []string{
+		"The agent emitted its terminal result event, but the CLI process did not exit within the post-result grace period and was terminated.",
+		"Inspect the run log around '# result_received=' and '# post_result_terminated=' to review what the agent reported before hanging.",
+		"If the CLI needs longer to flush or shut down helpers after finishing, increase 'post_result_grace_seconds' under 'agent:' in ~/.kaos-control/config.yaml.",
 	}
 )
 

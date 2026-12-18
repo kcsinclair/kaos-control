@@ -608,7 +608,25 @@ const providerDisconnectThreshold = 3
 // When the project doesn't wire FailoverPolicy at all (e.g. tests), this
 // defaults to pause_queue — the safest fail-closed behaviour, and exactly
 // the dispatcher's pre-Milestone-3 default when failover wasn't configured.
+// isRunLocalFailureReason reports whether reason is a runner/process-level
+// failure code (not a provider-switchover event). Unless an operator explicitly
+// assigns a policy action for it, the dispatcher marks the job failed rather
+// than pausing the whole queue as if a provider rate limit occurred.
+func isRunLocalFailureReason(reason string) bool {
+	switch reason {
+	case "post_result_hang", "process_killed", "agent_error":
+		return true
+	default:
+		return false
+	}
+}
+
 func (d *Dispatcher) handleClassifiedFailure(ctx context.Context, job *Job, pa ProjectAccess, reason string, result runResult) {
+	if isRunLocalFailureReason(reason) && (pa.FailoverPolicy == nil || pa.FailoverPolicy().Actions[reason] == "") {
+		_ = d.store.MarkTerminal(job.ID, StateFailed, reason)
+		d.broadcastJobEvent("queue.finished", job, "failed")
+		return
+	}
 	action := "pause_queue"
 	if pa.FailoverPolicy != nil {
 		action = pa.FailoverPolicy().ActionFor(reason)

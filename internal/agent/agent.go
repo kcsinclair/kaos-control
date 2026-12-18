@@ -276,7 +276,11 @@ func writeRunLogHeader(w io.Writer, run Run, args any) {
 	fmt.Fprintf(w, "# started=%s\n\n", time.Now().Format(time.RFC3339))
 }
 
-// startCommandProcess is the shared subprocess launcher used by CLI drivers.
+// defaultPostResultGrace bounds how long the supervisor waits for a process to
+// exit after emitting its terminal result event before terminating it. Var so
+// tests can shorten it; overridden by AppAgentConfig.PostResultGraceSeconds.
+var defaultPostResultGrace = 10 * time.Second
+
 // readerDrainGrace bounds how long the process-reaper waits AFTER the child
 // process exits for the stdout/stderr readers to hit EOF before closing the
 // pipe read ends. Normal runs drain in well under a millisecond; the grace
@@ -556,6 +560,10 @@ type Manager struct {
 	// (local-model-operability Milestone 3). Default 60s.
 	modelLoadingTimeout time.Duration
 
+	// postResultGrace bounds how long supervise waits for a process to exit
+	// after emitting its terminal result event before terminating it.
+	postResultGrace time.Duration
+
 	// Lifecycle management for the background Claude Code hooks-API version
 	// probe (checkClaudeVersion). Cancelled and awaited by Close() so no
 	// helper subprocess outlives the Manager.
@@ -601,6 +609,10 @@ func New(
 	if modelLoadingTimeout <= 0 {
 		modelLoadingTimeout = 60 * time.Second
 	}
+	postResultGrace := time.Duration(agentCfg.PostResultGraceSeconds) * time.Second
+	if postResultGrace <= 0 {
+		postResultGrace = defaultPostResultGrace
+	}
 	// #nosec G118 -- versionCancel is stored on Manager and called in Manager.Close
 	versionCtx, versionCancel := context.WithCancel(context.Background())
 
@@ -624,6 +636,7 @@ func New(
 		requireBypassPerms:  requireBypass,
 		killer:              defaultProcessKiller{},
 		modelLoadingTimeout: modelLoadingTimeout,
+		postResultGrace:     postResultGrace,
 		versionCtx:          versionCtx,
 		versionCancel:       versionCancel,
 	}
@@ -1190,6 +1203,33 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 	// is_error:false — i.e. the agent task completed successfully. Used to stop a
 	// non-zero process exit code from overriding a clean success (GitHub #14).
 	var resultEventSuccess bool
+	// resultEventText captures the terminal message from an error result event
+	// so failed runs with empty stderr still preserve an explanation.
+	var resultEventText string
+	var resultReceivedAt time.Time
+
+	// Post-result exit watchdog: once a process emits its terminal result
+	// event, waiting indefinitely for it to exit is never correct. If it does
+	// not exit within m.postResultGrace we terminate it and record why.
+	var (
+		postResultMu           sync.Mutex
+		processExited          bool
+		postResultTerminated   bool
+		postResultTerminatedAt time.Time
+		postResultTimer        *time.Timer
+	)
+	stopPostResultWatchdog := func() (terminated bool, terminatedAt time.Time) {
+		postResultMu.Lock()
+		processExited = true
+		if postResultTimer != nil {
+			postResultTimer.Stop()
+		}
+		terminated = postResultTerminated
+		terminatedAt = postResultTerminatedAt
+		postResultMu.Unlock()
+		return terminated, terminatedAt
+	}
+	defer stopPostResultWatchdog()
 
 	// Auth-error tracker: counts consecutive api_retry/401 events; once the
 	// threshold is reached the run is killed early and queue.auth_error is
@@ -1262,10 +1302,37 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 					}
 				}
 				// Track terminal result events so we can detect truncated streams,
-				// and whether the result was a success (is_error:false).
+				// whether the result was a success (is_error:false), and arm the
+				// post-result exit watchdog.
 				if isResultEvent(payload) {
 					resultEventSeen = true
 					resultEventSuccess = !resultEventIsError(payload)
+					if txt := resultEventErrorText(payload); txt != "" {
+						resultEventText = txt
+					}
+					if resultReceivedAt.IsZero() {
+						resultReceivedAt = time.Now()
+						if grace := m.postResultGrace; grace > 0 && !authErrKilled {
+							postResultMu.Lock()
+							if !processExited && postResultTimer == nil {
+								postResultTimer = time.AfterFunc(grace, func() {
+									postResultMu.Lock()
+									if processExited {
+										postResultMu.Unlock()
+										return
+									}
+									postResultTerminated = true
+									postResultTerminatedAt = time.Now()
+									postResultMu.Unlock()
+									slog.Warn("agent: process did not exit within grace after terminal result event; terminating",
+										"run_id", run.RunID, "agent", run.AgentName, "driver", run.Driver,
+										"grace", grace)
+									m.killer.Kill(proc)
+								})
+							}
+							postResultMu.Unlock()
+						}
+					}
 				}
 			}
 		}
@@ -1328,6 +1395,7 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 	// Wait for the process to fully exit.
 	waitErr := proc.Wait()
 	finishedAt := time.Now()
+	wasPostResultTerminated, postResultKilledAt := stopPostResultWatchdog()
 
 	// Transient-failure classification (switch-provider-3-be Milestone 3): the
 	// openai-compatible driver wraps HTTP 529/429/gateway-unreachable failures
@@ -1559,12 +1627,52 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 	row.StderrTail = proc.StderrTail()
 	row.ArtifactsProduced = produced
 
+	// Post-result hang recording: if the process lingered past the post-result
+	// grace period and we had to terminate it, annotate the run log and record
+	// structured details (and a distinct failure_reason when the run failed).
+	var remediation []string
+	if wasPostResultTerminated {
+		postResultWaitMs := finishedAt.Sub(resultReceivedAt).Milliseconds()
+		if postResultWaitMs < 0 {
+			postResultWaitMs = 0
+		}
+		if run.LogPath != "" {
+			appendRunLogLine(run.LogPath, fmt.Sprintf(
+				"# post_result_terminated=%s grace=%s post_result_wait_ms=%d",
+				postResultKilledAt.Format(runLogTimestampFormat),
+				m.postResultGrace,
+				postResultWaitMs,
+			))
+		}
+		if row.ErrorDetails == nil {
+			row.ErrorDetails = make(map[string]any)
+		}
+		row.ErrorDetails["post_result_terminated"] = true
+		row.ErrorDetails["result_received_at"] = resultReceivedAt.Format(runLogTimestampFormat)
+		row.ErrorDetails["post_result_wait_ms"] = postResultWaitMs
+		row.ErrorDetails["post_result_grace_ms"] = m.postResultGrace.Milliseconds()
+		if waitErr != nil {
+			row.ErrorDetails["wait_error"] = maskSecretsInText(waitErr.Error())
+		}
+		if resultEventText != "" {
+			row.ErrorDetails["result_error"] = maskSecretsInText(resultEventText)
+		}
+		if failureReason == "" && status == "failed" {
+			failureReason = FailureReasonPostResultHang
+			remediation = postResultHangRemediation
+			msg := fmt.Sprintf("process did not exit within %s after emitting terminal result event", m.postResultGrace)
+			if resultEventText != "" {
+				msg += ": " + maskSecretsInText(resultEventText)
+			}
+			row.ErrorDetails["message"] = msg
+		}
+	}
+
 	// Structured error taxonomy (local-model-operability FR-3/NFR-2): when
 	// nothing above already classified the failure (auth_error,
-	// truncated_stream), try to classify it from the driver error and
-	// captured stderr. Skip a plain user Kill — that's an intentional
+	// truncated_stream, post_result_hang), try to classify it from the driver
+	// error and captured stderr. Skip a plain user Kill — that's an intentional
 	// action, not a failure to explain.
-	var remediation []string
 	if failureReason == "" && (status == "failed" || status == "killed-timeout") {
 		var classified string
 		classified, remediation, row.ErrorDetails = ClassifyRunError(waitErr, row.StderrTail, nil)
@@ -2491,6 +2599,33 @@ func resultEventIsError(payload map[string]any) bool {
 	// Claude shape: {"type":"result","is_error":bool,...}.
 	isErr, _ := ev["is_error"].(bool)
 	return isErr
+}
+
+// resultEventErrorText extracts the terminal message carried by an error result
+// event (Claude's `result` string when `is_error:true`, or agy's
+// `status + ": " + response` when `status != "SUCCESS"`). Returns "" for
+// successful or empty result events.
+func resultEventErrorText(payload map[string]any) string {
+	if !resultEventIsError(payload) {
+		return ""
+	}
+	ev, _ := payload["event"].(map[string]any)
+	if ev == nil {
+		return ""
+	}
+	if result, ok := ev["result"].(map[string]any); ok {
+		status, _ := result["status"].(string)
+		resp, _ := result["response"].(string)
+		if resp != "" && status != "" {
+			return status + ": " + resp
+		}
+		if resp != "" {
+			return resp
+		}
+		return status
+	}
+	txt, _ := ev["result"].(string)
+	return strings.TrimSpace(txt)
 }
 
 // isFirstContentToken reports whether a decoded stream-json event represents

@@ -547,6 +547,9 @@ func TestLoadApp_AgentPrecheckDefaults(t *testing.T) {
 	if cfg.Agent.InitEventTimeoutSeconds != 10 {
 		t.Errorf("InitEventTimeoutSeconds = %d, want 10", cfg.Agent.InitEventTimeoutSeconds)
 	}
+	if cfg.Agent.PostResultGraceSeconds != 10 {
+		t.Errorf("PostResultGraceSeconds = %d, want 10", cfg.Agent.PostResultGraceSeconds)
+	}
 	if cfg.Agent.RequireBypassPermissions == nil {
 		t.Fatal("RequireBypassPermissions is nil, want non-nil pointer to true")
 	}
