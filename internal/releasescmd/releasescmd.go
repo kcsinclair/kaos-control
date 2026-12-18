@@ -6,6 +6,7 @@ package releasescmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -13,10 +14,20 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/kaos-control/kaos-control/internal/cliclient"
 	"github.com/kaos-control/kaos-control/internal/config"
 	"github.com/kaos-control/kaos-control/internal/index"
 	"github.com/kaos-control/kaos-control/internal/release"
 )
+
+const releasesUsage = `Usage: kaos-control releases <subcommand> [flags]
+
+Subcommands:
+  show <release-id>          Show release metadata, progress, status breakdown, and blockers
+  rehydrate --project <id>   Offline: upsert lifecycle/releases/*.md into the project SQLite index
+
+Run 'kaos-control releases <subcommand> --help' for subcommand-specific flags.
+`
 
 const rehydrateUsage = `Usage: kaos-control releases rehydrate --project <id> [flags]
 
@@ -30,43 +41,57 @@ Flags:
 `
 
 // Run is the entry point for `kaos-control releases <subcommand>`.
-func Run(args []string) error {
+// Returns conventional FR-18 exit codes (0, 1, 2, 3, 4).
+func Run(args []string) int {
 	if len(args) == 0 {
-		return fmt.Errorf("releases requires a subcommand; try: releases rehydrate --help")
+		fmt.Fprint(os.Stderr, releasesUsage)
+		return cliclient.ExitUsage
 	}
 	switch args[0] {
+	case "--help", "-help", "-h":
+		fmt.Print(releasesUsage)
+		return cliclient.ExitOK
 	case "rehydrate":
 		return runRehydrate(args[1:])
+	case "show":
+		return runShow(args[1:])
 	default:
-		return fmt.Errorf("unknown releases subcommand %q", args[0])
+		fmt.Fprintf(os.Stderr, "unknown releases subcommand %q\n\n%s", args[0], releasesUsage)
+		return cliclient.ExitUsage
 	}
 }
 
-func runRehydrate(args []string) error {
+func runRehydrate(args []string) int {
 	fs := flag.NewFlagSet("releases rehydrate", flag.ContinueOnError)
 	projectName := fs.String("project", "", "project name (required)")
 	cfgPath := fs.String("config", defaultConfigPath(), "path to app config.yaml")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, rehydrateUsage) }
 
 	if err := fs.Parse(args); err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			return cliclient.ExitOK
+		}
+		return cliclient.ExitUsage
 	}
 	if *projectName == "" {
 		fs.Usage()
-		return fmt.Errorf("--project is required")
+		fmt.Fprintln(os.Stderr, "error: --project is required")
+		return cliclient.ExitUsage
 	}
 
 	// Load app config to find the data directory.
 	appCfg, err := config.LoadApp(*cfgPath)
 	if err != nil {
-		return fmt.Errorf("loading app config: %w", err)
+		fmt.Fprintf(os.Stderr, "error: loading app config: %v\n", err)
+		return cliclient.ExitOpFailed
 	}
 
 	// Find the project entry.
 	registryDir := filepath.Dir(*cfgPath)
 	entries, err := config.LoadProjectRegistry(filepath.Join(registryDir, "projects"))
 	if err != nil {
-		return fmt.Errorf("loading project registry: %w", err)
+		fmt.Fprintf(os.Stderr, "error: loading project registry: %v\n", err)
+		return cliclient.ExitOpFailed
 	}
 	var entry *config.ProjectEntry
 	for _, e := range entries {
@@ -76,7 +101,8 @@ func runRehydrate(args []string) error {
 		}
 	}
 	if entry == nil {
-		return fmt.Errorf("project %q not found in registry", *projectName)
+		fmt.Fprintf(os.Stderr, "error: project %q not found in registry\n", *projectName)
+		return cliclient.ExitOpFailed
 	}
 
 	// Open the project's index through index.Open, as the server does, so an
@@ -87,24 +113,31 @@ func runRehydrate(args []string) error {
 	// it never auto-transitions or rewrites artifacts.
 	projCfg, err := config.LoadProject(entry.Path)
 	if err != nil {
-		return fmt.Errorf("loading project config: %w", err)
+		fmt.Fprintf(os.Stderr, "error: loading project config: %v\n", err)
+		return cliclient.ExitOpFailed
 	}
 	dbPath := filepath.Join(appCfg.DataDir, entry.Name, "index.db")
 	idx, err := index.Open(dbPath, entry.Path, projCfg.Stages, index.WithIgnore(projCfg.Ignore))
 	if err != nil {
-		return fmt.Errorf("opening index at %s: %w", dbPath, err)
+		fmt.Fprintf(os.Stderr, "error: opening index at %s: %v\n", dbPath, err)
+		return cliclient.ExitOpFailed
 	}
 	defer idx.Close()
 
 	store := release.NewStore(idx.DB())
 	result, err := release.Rehydrate(context.Background(), store, entry.Name, entry.Path)
 	if err != nil {
-		return fmt.Errorf("rehydrate: %w", err)
+		fmt.Fprintf(os.Stderr, "error: rehydrate: %v\n", err)
+		return cliclient.ExitOpFailed
 	}
 
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
-	return enc.Encode(result)
+	if err := enc.Encode(result); err != nil {
+		fmt.Fprintf(os.Stderr, "error: encoding output: %v\n", err)
+		return cliclient.ExitOpFailed
+	}
+	return cliclient.ExitOK
 }
 
 func defaultConfigPath() string {

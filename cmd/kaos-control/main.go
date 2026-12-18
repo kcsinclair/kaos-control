@@ -15,9 +15,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kaos-control/kaos-control/cmd/kaos-control/artifactscmd"
 	"github.com/kaos-control/kaos-control/cmd/kaos-control/authcmd"
+	"github.com/kaos-control/kaos-control/cmd/kaos-control/defectscmd"
 	"github.com/kaos-control/kaos-control/cmd/kaos-control/devopscmd"
 	"github.com/kaos-control/kaos-control/cmd/kaos-control/hookcmd"
+	"github.com/kaos-control/kaos-control/cmd/kaos-control/lintcmd"
+	"github.com/kaos-control/kaos-control/cmd/kaos-control/projectcmd"
+	"github.com/kaos-control/kaos-control/cmd/kaos-control/questionscmd"
+	"github.com/kaos-control/kaos-control/cmd/kaos-control/reportscmd"
 	"github.com/kaos-control/kaos-control/internal/agent"
 	"github.com/kaos-control/kaos-control/internal/architecture"
 	"github.com/kaos-control/kaos-control/internal/auth"
@@ -47,6 +53,14 @@ Commands:
   serve              Start the HTTP server (same as -d/--daemon)
   init               Initialise a new project directory
   auth               Manage users, passwords, and API tokens
+  artifacts          Query, inspect, view lineages, and transition artifacts
+  questions          List and answer open questions on blocked artifacts
+  doctor             Validate project artifacts, lineage rules, and directives
+  lint               Alias for doctor (supports --fix for safe auto-repairs)
+  project            List, register, and dynamically reload projects
+  releases           Inspect release health (show) or rehydrate releases
+  defects            List defects or raise a defect from an agent run
+  reports            View aggregated agent usage, cost, and token reports
   devops             DevOps operations against a registered project
   hook-helper        PreToolUse hook helper (called by Claude Code)
   backfill-created   Add created: frontmatter to legacy artefacts using
@@ -55,7 +69,6 @@ Commands:
                        backfill agent-run-metrics --project <id>
   migrate-directives Upgrade a project from a single CLAUDE.md to the
                      AGENTS.md-primary directive set
-  releases           Release management operations
 
 Flags:
   -d, --daemon       Start the foreground HTTP server (required to run the server)
@@ -107,6 +120,18 @@ func main() {
 			return
 		case "auth":
 			os.Exit(authcmd.Run(os.Args[2:]))
+		case "artifacts":
+			os.Exit(artifactscmd.Run(os.Args[2:]))
+		case "questions":
+			os.Exit(questionscmd.Run(os.Args[2:]))
+		case "doctor", "lint":
+			os.Exit(lintcmd.Run(os.Args[2:]))
+		case "project":
+			os.Exit(projectcmd.Run(os.Args[2:]))
+		case "defects":
+			os.Exit(defectscmd.Run(os.Args[2:]))
+		case "reports":
+			os.Exit(reportscmd.Run(os.Args[2:]))
 		case "devops":
 			os.Exit(devopscmd.Run(os.Args[2:]))
 		case "hook-helper":
@@ -131,11 +156,7 @@ func main() {
 			}
 			return
 		case "releases":
-			if err := releasescmd.Run(os.Args[2:]); err != nil {
-				fmt.Fprintln(os.Stderr, "error:", err)
-				os.Exit(1)
-			}
-			return
+			os.Exit(releasescmd.Run(os.Args[2:]))
 		case "serve":
 			// Strip "serve" so flag.Parse in run() sees only server flags.
 			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
