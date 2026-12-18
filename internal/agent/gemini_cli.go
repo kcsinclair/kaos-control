@@ -7,11 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"log/slog"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"sync"
 	"time"
 )
@@ -74,26 +70,11 @@ func (d *GeminiCliDriver) Start(ctx context.Context, run Run) (Process, error) {
 	progressCh := make(chan ProgressEvent, 64)
 
 	// Open the per-run log file if configured.
-	var logFile *os.File
-	if run.LogPath != "" {
-		if err := os.MkdirAll(filepath.Dir(run.LogPath), 0o755); err != nil {
-			slog.Warn("agent: creating log dir failed", "path", run.LogPath, "err", err)
-		} else {
-			f, err := os.OpenFile(run.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-			if err != nil {
-				slog.Warn("agent: opening log file failed", "path", run.LogPath, "err", err)
-			} else {
-				logFile = f
-				writeRunLogHeader(logFile, run, args)
-			}
-		}
-	}
+	logWriter := openRunLog(run.LogPath, run, args)
 
 	if err := cmd.Start(); err != nil {
 		closeAllPipes()
-		if logFile != nil {
-			_ = logFile.Close()
-		}
+		logWriter.Close()
 		return nil, fmt.Errorf("starting agy: %w", err)
 	}
 	closeChildEnds()
@@ -103,7 +84,7 @@ func (d *GeminiCliDriver) Start(ctx context.Context, run Run) (Process, error) {
 
 	waitErr := make(chan error, 1)
 	exited := make(chan struct{})
-	p := &cliProcess{cmd: cmd, progress: progressCh, stderr: rb, logFile: logFile, waitErr: waitErr, exited: exited}
+	p := &cliProcess{cmd: cmd, progress: progressCh, stderr: rb, logFile: logWriter, waitErr: waitErr, exited: exited}
 
 	// Stream starts with opening started event to let UI know it initiated.
 	select {
@@ -119,19 +100,18 @@ func (d *GeminiCliDriver) Start(ctx context.Context, run Run) (Process, error) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	// Pipe stdout: tee to log file, parse agy NDJSON or wrap raw text, send as
-	// progress events. Track TTFT from the first step_update carrying a
-	// non-empty text_delta.
+	// Pipe stdout: tee to log file with per-event wall-clock timestamps, parse
+	// agy NDJSON or wrap raw text, send as progress events. Track TTFT from the
+	// first step_update carrying a non-empty text_delta.
 	go func() {
 		defer wg.Done()
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 		var firstTokenSeen bool
 		for sc.Scan() {
+			now := time.Now()
 			line := sc.Text()
-			if logFile != nil {
-				_, _ = io.WriteString(logFile, line+"\n")
-			}
+			logWriter.WriteEventLine(now, line)
 			ev := ProgressEvent{Raw: line}
 			var parsed map[string]any
 			if err := json.Unmarshal([]byte(line), &parsed); err == nil {
@@ -139,6 +119,9 @@ func (d *GeminiCliDriver) Start(ctx context.Context, run Run) (Process, error) {
 					// agy stream-json shape: forward the parsed object as-is so
 					// the frontend can render it natively.
 					ev.Event = parsed
+					if isResultEventMap(parsed) {
+						logWriter.WriteResultReceived(now)
+					}
 					if !firstTokenSeen && run.OnTTFT != nil && agyStepUpdateHasTextDelta(parsed) {
 						firstTokenSeen = true
 						run.OnTTFT(time.Since(runStart).Milliseconds())
@@ -169,9 +152,7 @@ func (d *GeminiCliDriver) Start(ctx context.Context, run Run) (Process, error) {
 			n, err := stderr.Read(buf)
 			if n > 0 {
 				rb.Write(buf[:n])
-				if logFile != nil {
-					_, _ = logFile.Write(buf[:n])
-				}
+				logWriter.WriteStderr(buf[:n])
 			}
 			if err != nil {
 				break
@@ -185,14 +166,12 @@ func (d *GeminiCliDriver) Start(ctx context.Context, run Run) (Process, error) {
 	// pipe read ends and stashing cmd.Wait()'s result on waitErr.
 	go reapAfterDrain(cmd, &wg, run.RunID, waitErr, exited, stdout, stderr)
 
-	// Wait and clean up goroutine.
+	// Wait and clean up goroutine: flush and close the log before closing
+	// progressCh so supervise observes the complete log file on disk.
 	go func() {
 		wg.Wait()
+		logWriter.WriteFinishedAndClose(time.Now())
 		close(progressCh)
-		if logFile != nil {
-			fmt.Fprintf(logFile, "\n# finished=%s\n", time.Now().Format(time.RFC3339))
-			_ = logFile.Close()
-		}
 	}()
 
 	return p, nil

@@ -7,10 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"sync"
 	"time"
 )
@@ -27,7 +24,7 @@ type stubProcess struct {
 	cmd       *exec.Cmd
 	progress  chan ProgressEvent
 	stderrBuf *ringBuf
-	logFile   *os.File // nil if no log path was configured
+	logFile   *runLogWriter // nil if no log path was configured
 }
 
 func (d *ShellStubDriver) Start(ctx context.Context, run Run) (Process, error) {
@@ -51,29 +48,14 @@ func (d *ShellStubDriver) Start(ctx context.Context, run Run) (Process, error) {
 	progressCh := make(chan ProgressEvent, 64)
 
 	// Open the per-run log file if configured, mirroring startCommandProcess.
-	var logFile *os.File
-	if run.LogPath != "" {
-		if err := os.MkdirAll(filepath.Dir(run.LogPath), 0o755); err != nil {
-			slog.Warn("shell-stub agent: creating log dir failed", "path", run.LogPath, "err", err)
-		} else {
-			f, err := os.OpenFile(run.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-			if err != nil {
-				slog.Warn("shell-stub agent: opening log file failed", "path", run.LogPath, "err", err)
-			} else {
-				logFile = f
-				writeRunLogHeader(logFile, run, nil)
-			}
-		}
-	}
+	logWriter := openRunLog(run.LogPath, run, nil)
 
 	if err := cmd.Start(); err != nil {
-		if logFile != nil {
-			_ = logFile.Close()
-		}
+		logWriter.Close()
 		return nil, fmt.Errorf("shell-stub start: %w", err)
 	}
 
-	p := &stubProcess{cmd: cmd, progress: progressCh, stderrBuf: rb, logFile: logFile}
+	p := &stubProcess{cmd: cmd, progress: progressCh, stderrBuf: rb, logFile: logWriter}
 
 	// Both reader goroutines below only ever write to progressCh (the stdout
 	// scanner) or read from stderr (never touching progressCh). Neither may
@@ -88,11 +70,16 @@ func (d *ShellStubDriver) Start(ctx context.Context, run Run) (Process, error) {
 		defer wg.Done()
 		sc := bufio.NewScanner(stdout)
 		for sc.Scan() {
+			now := time.Now()
 			line := sc.Text()
+			logWriter.WriteEventLine(now, line)
 			ev := ProgressEvent{Raw: line}
 			var parsed map[string]any
 			if json.Unmarshal([]byte(line), &parsed) == nil {
 				ev.Event = parsed
+				if isResultEventMap(parsed) {
+					logWriter.WriteResultReceived(now)
+				}
 			}
 			select {
 			case progressCh <- ev:
@@ -108,6 +95,7 @@ func (d *ShellStubDriver) Start(ctx context.Context, run Run) (Process, error) {
 			n, readErr := stderr.Read(buf)
 			if n > 0 {
 				rb.Write(buf[:n])
+				logWriter.WriteStderr(buf[:n])
 			}
 			if readErr != nil {
 				break
@@ -117,10 +105,7 @@ func (d *ShellStubDriver) Start(ctx context.Context, run Run) (Process, error) {
 
 	go func() {
 		wg.Wait()
-		if logFile != nil {
-			fmt.Fprintf(logFile, "\n# finished=%s\n", time.Now().Format(time.RFC3339))
-			_ = logFile.Close()
-		}
+		logWriter.WriteFinishedAndClose(time.Now())
 		close(progressCh)
 	}()
 
