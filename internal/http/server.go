@@ -355,6 +355,7 @@ func (s *Server) buildRouter() chi.Router {
 				r.Get("/config/roadmap", s.handleGetRoadmapConfig)
 				r.Get("/config/open-questions", s.handleGetOpenQuestionsConfig)
 				r.Get("/config/health", s.handleGetConfigHealth)
+				r.Post("/reload", s.handleReloadProject)
 
 				// Roles and users
 				r.Get("/roles", s.handleGetRoles)

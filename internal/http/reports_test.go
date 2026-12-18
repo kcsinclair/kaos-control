@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/kaos-control/kaos-control/internal/reports"
 )
@@ -41,5 +42,50 @@ func TestHandleGetFailoverReport(t *testing.T) {
 	}
 	if len(report.PerProvider) != 1 || report.PerProvider[0].Provider != "anthropic-cloud" || report.PerProvider[0].FailoverCount != 1 {
 		t.Fatalf("unexpected per-provider report: %+v", report.PerProvider)
+	}
+}
+
+func TestParseSinceDuration(t *testing.T) {
+	valid := []struct {
+		in   string
+		want time.Duration
+	}{
+		{"7d", 7 * 24 * time.Hour},
+		{"2w", 14 * 24 * time.Hour},
+		{"24h", 24 * time.Hour},
+		{"30m", 30 * time.Minute},
+	}
+	for _, tc := range valid {
+		got, err := parseSinceDuration(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("parseSinceDuration(%q) = (%v, %v), want (%v, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "0d", "-5d", "abc", "0h", "-1h", "7x"} {
+		if _, err := parseSinceDuration(bad); err == nil {
+			t.Errorf("parseSinceDuration(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestHandleGetAgentUsageReport_Since(t *testing.T) {
+	p, cleanup := newTestProjectWithGit(t)
+	defer cleanup()
+	s := &Server{}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/p/test/reports/agent-usage?since=7d", nil)
+	req = withProjectAndUser(req, p, "admin@test")
+	w := httptest.NewRecorder()
+	s.handleGetAgentUsageReport(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("valid since=7d status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+
+	reqBad := httptest.NewRequest(http.MethodGet, "/api/p/test/reports/agent-usage?since=bogus", nil)
+	reqBad = withProjectAndUser(reqBad, p, "admin@test")
+	wBad := httptest.NewRecorder()
+	s.handleGetAgentUsageReport(wBad, reqBad)
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid since status = %d, want 400; body: %s", wBad.Code, wBad.Body.String())
 	}
 }

@@ -783,6 +783,15 @@ func resolveReleaseID(store *release.Store, projectID, ref string) (int64, bool,
 	if rel != nil {
 		return rel.ID, true, nil
 	}
+	if slug := release.Slugify(ref); slug != "" && slug != ref {
+		bySlug, err := store.GetBySlug(projectID, slug)
+		if err != nil {
+			return 0, false, err
+		}
+		if bySlug != nil {
+			return bySlug.ID, true, nil
+		}
+	}
 	if id, perr := strconv.ParseInt(ref, 10, 64); perr == nil {
 		byID, err := store.Get(projectID, id)
 		if err != nil {

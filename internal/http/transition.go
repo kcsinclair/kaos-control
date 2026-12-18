@@ -83,12 +83,20 @@ func (s *Server) handleTransitionArtifact(w http.ResponseWriter, r *http.Request
 	relPath := strings.TrimSuffix(rawParam, "/transition")
 
 	var req struct {
-		To      string `json:"to"`
-		Comment string `json:"comment"`
+		To           string `json:"to"`
+		TargetStatus string `json:"target_status"`
+		Comment      string `json:"comment"`
+		Note         string `json:"note"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("bad_request", "invalid JSON: "+err.Error()))
 		return
+	}
+	if req.To == "" {
+		req.To = req.TargetStatus
+	}
+	if req.Comment == "" {
+		req.Comment = req.Note
 	}
 	if req.To == "" {
 		writeJSON(w, http.StatusBadRequest, apiError("bad_request", "field 'to' is required"))

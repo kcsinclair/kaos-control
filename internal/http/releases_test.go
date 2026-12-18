@@ -233,3 +233,31 @@ func TestRelease_GitCommits(t *testing.T) {
 		t.Errorf("expected clean working tree after all release operations, got dirty: %v", mods)
 	}
 }
+
+func TestResolveReleaseID_SlugifyFallback(t *testing.T) {
+	p, cleanup := newTestProjectWithGit(t)
+	defer cleanup()
+	s := &Server{}
+
+	// Create release named "KC-Release6" (slug: "kc-release6").
+	req := httptest.NewRequest(http.MethodPost, "/api/p/test/releases",
+		strings.NewReader(`{"name":"KC-Release6","status":"active"}`))
+	req = withProjectAndUser(req, p, "admin@test")
+	w := httptest.NewRecorder()
+	s.handleCreateRelease(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create release got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Look up via mixed-case display name "KC-Release6" and lowercase slug "kc-release6".
+	for _, ref := range []string{"KC-Release6", "kc-release6", "1"} {
+		getReq := httptest.NewRequest(http.MethodGet, "/api/p/test/releases/"+ref, nil)
+		getReq = withProjectAndUser(getReq, p, "admin@test")
+		getReq = withChiReleaseID(getReq, ref)
+		getW := httptest.NewRecorder()
+		s.handleGetRelease(getW, getReq)
+		if getW.Code != http.StatusOK {
+			t.Fatalf("GET release %q got %d, want 200; body: %s", ref, getW.Code, getW.Body.String())
+		}
+	}
+}

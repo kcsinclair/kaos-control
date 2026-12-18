@@ -19,6 +19,7 @@ import (
 	kgit "github.com/kaos-control/kaos-control/internal/git"
 	"github.com/kaos-control/kaos-control/internal/initcmd"
 	"github.com/kaos-control/kaos-control/internal/project"
+	"github.com/kaos-control/kaos-control/internal/release"
 )
 
 // projectSummary is the JSON representation of a registered project.
@@ -28,6 +29,7 @@ type projectSummary struct {
 	Description string `json:"description"`
 	Owner       string `json:"owner"`
 	Initialised bool   `json:"initialised"`
+	Status      string `json:"status"`
 	// DirectivesMigrationAvailable is true when the project is still on the
 	// legacy single-CLAUDE.md layout and could be upgraded to the
 	// AGENTS.md-primary directive set (see directives.NeedsMigration) — the
@@ -40,18 +42,30 @@ func entryToSummary(e *config.ProjectEntry) projectSummary {
 	if err != nil {
 		slog.Warn("checking directives migration availability", "project", e.Name, "err", err)
 	}
+	init := config.IsInitialised(e.Path)
+	status := "ready"
+	if !init {
+		status = "uninitialised"
+	}
 	return projectSummary{
 		Name:                         e.Name,
 		Path:                         e.Path,
 		Description:                  e.Description,
 		Owner:                        e.Owner,
-		Initialised:                  config.IsInitialised(e.Path),
+		Initialised:                  init,
+		Status:                       status,
 		DirectivesMigrationAvailable: migrationAvailable,
 	}
 }
 
 func projectToSummary(p *project.Project) projectSummary {
-	return entryToSummary(p.Entry)
+	sum := entryToSummary(p.Entry)
+	if sum.Initialised {
+		if cfg := p.Config(); cfg != nil && len(cfg.RepairNotes) > 0 {
+			sum.Status = "degraded"
+		}
+	}
+	return sum
 }
 
 // handleListProjects returns all registered projects.
@@ -535,13 +549,14 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 // mode uses Path; new mode uses Parent + DirName (the target directory name,
 // distinct from the project Name).
 type createProjectRequest struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Owner       string `json:"owner"`
-	Mode        string `json:"mode"`
-	Path        string `json:"path,omitempty"`
-	Parent      string `json:"parent,omitempty"`
-	DirName     string `json:"dirName,omitempty"`
+	Name               string `json:"name"`
+	Description        string `json:"description"`
+	Owner              string `json:"owner"`
+	Mode               string `json:"mode"`
+	Path               string `json:"path,omitempty"`
+	Parent             string `json:"parent,omitempty"`
+	DirName            string `json:"dirName,omitempty"`
+	RequireInitialised bool   `json:"require_initialised,omitempty"`
 }
 
 // createProjectResult is the response for POST /projects: the registered
@@ -640,34 +655,51 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res, err := initcmd.ScaffoldProject(initcmd.ScaffoldOptions{
-		ProjectRoot: target,
-		ProjectName: body.Name,
-		OwnerEmail:  user.Email,
-		// Force left zero — idempotent, so FR5 (non-destructive) holds for free.
-	})
-	if err != nil {
-		rollbackDir()
-		writeJSON(w, http.StatusInternalServerError, apiError("scaffold_failed", err.Error()))
-		return
-	}
-
 	var created []string
-	dirsCreated := 0
-	for _, d := range res.Dirs {
-		if d.Created {
-			created = append(created, d.Path)
-			dirsCreated++
+	partialCompletion := false
+
+	if body.RequireInitialised {
+		if !alreadyInitialised {
+			rollbackDir()
+			writeJSON(w, http.StatusBadRequest, apiError("not_initialised",
+				"directory does not contain an initialised lifecycle/config.yaml: "+target))
+			return
 		}
-	}
-	for _, f := range res.Files {
-		if f.Created {
-			created = append(created, f.Path)
+		if _, err := config.LoadProject(target); err != nil {
+			rollbackDir()
+			writeJSON(w, http.StatusBadRequest, apiError("invalid_config",
+				"invalid lifecycle/config.yaml: "+err.Error()))
+			return
 		}
+	} else {
+		res, err := initcmd.ScaffoldProject(initcmd.ScaffoldOptions{
+			ProjectRoot: target,
+			ProjectName: body.Name,
+			OwnerEmail:  user.Email,
+			// Force left zero — idempotent, so FR5 (non-destructive) holds for free.
+		})
+		if err != nil {
+			rollbackDir()
+			writeJSON(w, http.StatusInternalServerError, apiError("scaffold_failed", err.Error()))
+			return
+		}
+
+		dirsCreated := 0
+		for _, d := range res.Dirs {
+			if d.Created {
+				created = append(created, d.Path)
+				dirsCreated++
+			}
+		}
+		for _, f := range res.Files {
+			if f.Created {
+				created = append(created, f.Path)
+			}
+		}
+		// A partial pre-existing lifecycle/ tree is one where some (not all)
+		// stage directories already existed and the rest were just filled in.
+		partialCompletion = mode == "existing" && dirsCreated > 0 && dirsCreated < len(res.Dirs)
 	}
-	// A partial pre-existing lifecycle/ tree is one where some (not all)
-	// stage directories already existed and the rest were just filled in.
-	partialCompletion := mode == "existing" && dirsCreated > 0 && dirsCreated < len(res.Dirs)
 
 	entry := &config.ProjectEntry{
 		Name:        body.Name,
@@ -757,4 +789,48 @@ func resolveNewTargetForCreate(parent, dirName string) (string, map[string]any) 
 		return "", apiError("target_exists", "target already exists: "+target)
 	}
 	return target, nil
+}
+
+// handleReloadProject handles POST /api/p/{project}/reload (FR-11):
+// reloads lifecycle/config.yaml, refreshes the live agent roster without
+// terminating active runs, re-scans the SQLite artifact index from disk, and
+// rehydrates releases from lifecycle/releases/*.md.
+func (s *Server) handleReloadProject(w http.ResponseWriter, r *http.Request) {
+	p := projectFromCtx(r.Context())
+	if p == nil {
+		writeJSON(w, http.StatusInternalServerError, apiError("no_project", "no project in context"))
+		return
+	}
+	if !requireRole(w, r, p, RolesDevopsOrAdmin...) {
+		return
+	}
+
+	if err := p.ReloadConfig(); err != nil {
+		writeJSON(w, http.StatusBadRequest, apiError("reload_failed", err.Error()))
+		return
+	}
+
+	cfg := p.Config()
+	if p.Agents == nil && len(cfg.Agents) > 0 {
+		slog.Warn("project reload: agents configured in lifecycle/config.yaml but agent manager was not initialised at project open",
+			"project", p.Entry.Name, "agents", len(cfg.Agents))
+	}
+
+	if p.Idx != nil {
+		if err := p.Idx.Scan(cfg.Stages); err != nil {
+			writeJSON(w, http.StatusInternalServerError, apiError("scan_failed", err.Error()))
+			return
+		}
+		if _, err := release.Rehydrate(r.Context(), release.NewStore(p.Idx.DB()), p.Entry.Name, p.Entry.Path); err != nil {
+			writeJSON(w, http.StatusInternalServerError, apiError("rehydrate_failed", err.Error()))
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"project":   p.Entry.Name,
+		"agents":    len(cfg.Agents),
+		"reindexed": true,
+	})
 }

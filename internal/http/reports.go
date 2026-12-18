@@ -4,11 +4,42 @@ package http
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kaos-control/kaos-control/internal/reports"
 )
+
+// parseSinceDuration parses relative window durations such as "7d", "2w",
+// "24h", or "30m" into a positive time.Duration.
+func parseSinceDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	if strings.HasSuffix(s, "d") {
+		n, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("invalid day duration %q", raw)
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	if strings.HasSuffix(s, "w") {
+		n, err := strconv.Atoi(strings.TrimSuffix(s, "w"))
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("invalid week duration %q", raw)
+		}
+		return time.Duration(n) * 7 * 24 * time.Hour, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid duration %q", raw)
+	}
+	return d, nil
+}
 
 // handleGetAgentUsageReport aggregates agent_runs data and returns the
 // summary + time-series analytics report.
@@ -19,18 +50,7 @@ func (s *Server) handleGetAgentUsageReport(w http.ResponseWriter, r *http.Reques
 	now := time.Now().UTC()
 	q := r.URL.Query()
 
-	// Parse `from` (default: now-30d).
-	from := now.AddDate(0, 0, -30)
-	if raw := q.Get("from"); raw != "" {
-		t, err := time.Parse(time.RFC3339, raw)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, apiError("bad_request", "invalid from: "+err.Error()))
-			return
-		}
-		from = t
-	}
-
-	// Parse `to` (default: now).
+	// Parse `to` first (default: now) so `?since=` is computed relative to `to`.
 	to := now
 	if raw := q.Get("to"); raw != "" {
 		t, err := time.Parse(time.RFC3339, raw)
@@ -39,6 +59,24 @@ func (s *Server) handleGetAgentUsageReport(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		to = t
+	}
+
+	// Parse `from` (explicit RFC3339 > relative `since` > default now-30d).
+	from := now.AddDate(0, 0, -30)
+	if raw := q.Get("from"); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, apiError("bad_request", "invalid from: "+err.Error()))
+			return
+		}
+		from = t
+	} else if sinceRaw := q.Get("since"); sinceRaw != "" {
+		dur, err := parseSinceDuration(sinceRaw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, apiError("bad_request", "invalid since: "+err.Error()))
+			return
+		}
+		from = to.Add(-dur)
 	}
 
 	if to.Before(from) {
