@@ -1,7 +1,7 @@
 ---
 title: CLI Commands for Artifacts, Questions, Releases and Project Health — Frontend Plan
 type: plan-frontend
-status: approved
+status: in-development
 lineage: cli-artifacts-and-project-tools
 parent: lifecycle/requirements/cli-artifacts-and-project-tools-2.md
 created: "2026-12-18T08:45:00Z"
