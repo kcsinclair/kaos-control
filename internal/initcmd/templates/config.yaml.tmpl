@@ -240,7 +240,7 @@ agents:
     driver: claude-code-cli
     model: opus
     active_status: clarifying
-    timeout_minutes: 0
+    timeout_minutes: 0  # 0 = bounded by app-level agent.max_run_duration_minutes ceiling (default 240m)
     allowed_write_paths:
       - lifecycle/requirements
       - lifecycle/ideas
@@ -271,7 +271,7 @@ agents:
     driver: claude-code-cli
     model: opus
     active_status: planning
-    timeout_minutes: 0
+    timeout_minutes: 0  # 0 = bounded by app-level agent.max_run_duration_minutes ceiling (default 240m)
     allowed_write_paths:
       - lifecycle/backend-plans
       - lifecycle/frontend-plans
@@ -303,7 +303,7 @@ agents:
     model: sonnet
     active_status: in-development
     done_on_success: true
-    timeout_minutes: 0
+    timeout_minutes: 0  # 0 = bounded by app-level agent.max_run_duration_minutes ceiling (default 240m)
     # allowed_write_paths is stack-specific — these defaults match a Go
     # project. Customise to your stack (e.g. `src`, `api`, `server`, …).
     allowed_write_paths:
@@ -329,7 +329,7 @@ agents:
     model: sonnet
     active_status: in-development
     done_on_success: true
-    timeout_minutes: 0
+    timeout_minutes: 0  # 0 = bounded by app-level agent.max_run_duration_minutes ceiling (default 240m)
     # allowed_write_paths is stack-specific — these defaults match a
     # Vue/SPA project in `web/`. Customise to your stack.
     allowed_write_paths:
@@ -354,7 +354,7 @@ agents:
     model: sonnet
     active_status: in-development
     done_on_success: true
-    timeout_minutes: 0
+    timeout_minutes: 0  # 0 = bounded by app-level agent.max_run_duration_minutes ceiling (default 240m)
     # allowed_write_paths is stack-specific — these defaults assume tests
     # live under `tests/`. Customise to your stack (e.g. `*_test.go`,
     # `__tests__`, `spec/`, …).
@@ -380,7 +380,7 @@ agents:
     driver: claude-code-cli
     model: sonnet
     active_status: in-qa
-    timeout_minutes: 0
+    timeout_minutes: 0  # 0 = bounded by app-level agent.max_run_duration_minutes ceiling (default 240m)
     allowed_write_paths:
       - lifecycle/defects
       - lifecycle/architecture/decisions
@@ -417,7 +417,7 @@ agents:
     done_on_success: true
     source_types:
       - doc
-    timeout_minutes: 0
+    timeout_minutes: 0  # 0 = bounded by app-level agent.max_run_duration_minutes ceiling (default 240m)
     # allowed_write_paths: docs live in `docs/` by default; lifecycle/features
     # holds `type: feature` artifacts (records of shipped capability). Customise
     # if your project ships docs from a different directory (e.g. `website/`).

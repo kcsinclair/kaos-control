@@ -147,6 +147,13 @@ type Run struct {
 	// eventually succeeds still reports every disconnect it hit along the
 	// way (FR-6.3).
 	OnProviderDisconnect func(providerName string, at time.Time)
+
+	// effectiveTimeout and timeoutSource record the timeout actually applied by
+	// StartRun ("agent_timeout" vs "hard_ceiling") so supervise can distinguish
+	// per-agent timeout_minutes from the app-level max_run_duration_minutes
+	// ceiling in error_details and remediation.
+	effectiveTimeout time.Duration
+	timeoutSource    string
 }
 
 // Process is a handle to a running agent.
@@ -280,6 +287,12 @@ func writeRunLogHeader(w io.Writer, run Run, args any) {
 // exit after emitting its terminal result event before terminating it. Var so
 // tests can shorten it; overridden by AppAgentConfig.PostResultGraceSeconds.
 var defaultPostResultGrace = 10 * time.Second
+
+// defaultMaxRunDuration is the app-level hard ceiling applied to every run
+// (including agents with timeout_minutes: 0) so a hung process cannot hold a
+// concurrency slot and lineage lock forever. Var so tests can shorten it;
+// overridden by AppAgentConfig.MaxRunDurationMinutes.
+var defaultMaxRunDuration = 240 * time.Minute
 
 // readerDrainGrace bounds how long the process-reaper waits AFTER the child
 // process exits for the stdout/stderr readers to hit EOF before closing the
@@ -564,6 +577,10 @@ type Manager struct {
 	// after emitting its terminal result event before terminating it.
 	postResultGrace time.Duration
 
+	// maxRunDuration is the app-level hard ceiling applied to every run so a
+	// hung process with timeout_minutes=0 cannot hold a slot/lock forever.
+	maxRunDuration time.Duration
+
 	// Lifecycle management for the background Claude Code hooks-API version
 	// probe (checkClaudeVersion). Cancelled and awaited by Close() so no
 	// helper subprocess outlives the Manager.
@@ -613,6 +630,10 @@ func New(
 	if postResultGrace <= 0 {
 		postResultGrace = defaultPostResultGrace
 	}
+	maxRunDuration := time.Duration(agentCfg.MaxRunDurationMinutes) * time.Minute
+	if maxRunDuration <= 0 {
+		maxRunDuration = defaultMaxRunDuration
+	}
 	// #nosec G118 -- versionCancel is stored on Manager and called in Manager.Close
 	versionCtx, versionCancel := context.WithCancel(context.Background())
 
@@ -637,6 +658,7 @@ func New(
 		killer:              defaultProcessKiller{},
 		modelLoadingTimeout: modelLoadingTimeout,
 		postResultGrace:     postResultGrace,
+		maxRunDuration:      maxRunDuration,
 		versionCtx:          versionCtx,
 		versionCancel:       versionCancel,
 	}
@@ -1007,11 +1029,16 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 		m.StoreRunPolicy(runID, policy)
 	}
 
-	// Start the driver process. timeout_minutes=0 disables the timeout.
+	// Start the driver process. timeout_minutes=0 falls back to the app-level
+	// hard ceiling (m.maxRunDuration) so a hung process cannot hold a
+	// concurrency slot and lineage lock forever.
+	effectiveTimeout, timeoutSource := resolveRunTimeout(ag.TimeoutMinutes, m.maxRunDuration)
+	run.effectiveTimeout = effectiveTimeout
+	run.timeoutSource = timeoutSource
 	var runCtx context.Context
 	var cancel context.CancelFunc
-	if ag.TimeoutMinutes > 0 {
-		runCtx, cancel = context.WithTimeout(context.Background(), time.Duration(ag.TimeoutMinutes)*time.Minute)
+	if effectiveTimeout > 0 {
+		runCtx, cancel = context.WithTimeout(context.Background(), effectiveTimeout)
 	} else {
 		runCtx, cancel = context.WithCancel(context.Background())
 	}
@@ -1677,14 +1704,32 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 	// ClassifyRunError alone misses them. Classify killed-timeout explicitly.
 	if failureReason == "" && status == "killed-timeout" {
 		failureReason = FailureReasonTimeout
-		remediation = runTimeoutRemediation
 		if row.ErrorDetails == nil {
 			row.ErrorDetails = make(map[string]any)
 		}
-		if waitErr != nil {
-			row.ErrorDetails["message"] = maskSecretsInText(waitErr.Error())
+		if run.timeoutSource == "hard_ceiling" {
+			remediation = hardCeilingTimeoutRemediation
+			row.ErrorDetails["timeout_source"] = "hard_ceiling"
+			if run.effectiveTimeout > 0 {
+				row.ErrorDetails["timeout_ms"] = run.effectiveTimeout.Milliseconds()
+				if mins := int(run.effectiveTimeout / time.Minute); mins > 0 {
+					row.ErrorDetails["max_run_duration_minutes"] = mins
+				}
+				row.ErrorDetails["message"] = fmt.Sprintf("run exceeded app-level hard run-duration ceiling (%s)", run.effectiveTimeout)
+			} else {
+				row.ErrorDetails["message"] = "run exceeded app-level hard run-duration ceiling"
+			}
 		} else {
-			row.ErrorDetails["message"] = "run exceeded configured timeout"
+			remediation = runTimeoutRemediation
+			row.ErrorDetails["timeout_source"] = "agent_timeout"
+			if run.TimeoutMinutes > 0 {
+				row.ErrorDetails["timeout_minutes"] = run.TimeoutMinutes
+			}
+			if waitErr != nil {
+				row.ErrorDetails["message"] = maskSecretsInText(waitErr.Error())
+			} else {
+				row.ErrorDetails["message"] = "run exceeded configured timeout"
+			}
 		}
 		if signalName != "" {
 			row.ErrorDetails["signal"] = signalName
@@ -2691,6 +2736,24 @@ func resultEventIsError(payload map[string]any) bool {
 	// Claude shape: {"type":"result","is_error":bool,...}.
 	isErr, _ := ev["is_error"].(bool)
 	return isErr
+}
+
+// resolveRunTimeout returns the effective timeout duration and source
+// ("agent_timeout" or "hard_ceiling") for a run. An agent with
+// timeout_minutes=0 inherits hardCeiling so no run is completely unbounded;
+// an agent whose timeout_minutes exceeds hardCeiling is capped at hardCeiling.
+func resolveRunTimeout(agentTimeoutMinutes int, hardCeiling time.Duration) (time.Duration, string) {
+	if agentTimeoutMinutes > 0 {
+		d := time.Duration(agentTimeoutMinutes) * time.Minute
+		if hardCeiling > 0 && d > hardCeiling {
+			return hardCeiling, "hard_ceiling"
+		}
+		return d, "agent_timeout"
+	}
+	if hardCeiling > 0 {
+		return hardCeiling, "hard_ceiling"
+	}
+	return 0, ""
 }
 
 // extractExitInfo inspects waitErr and returns the subprocess's exit code and

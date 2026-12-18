@@ -111,6 +111,11 @@ var (
 		"The run exceeded its configured timeout_minutes.",
 		"Increase 'timeout_minutes' on this agent's config, or check whether the provider is unusually slow/overloaded.",
 	}
+	hardCeilingTimeoutRemediation = []string{
+		"The run hit the app-level hard run-duration ceiling (agent.max_run_duration_minutes) and was terminated so it could not hold a concurrency slot and lineage lock indefinitely.",
+		"Inspect the run log to check whether the process hung or genuinely needed more time.",
+		"Raise 'max_run_duration_minutes' under 'agent:' in ~/.kaos-control/config.yaml or configure an explicit per-agent 'timeout_minutes'.",
+	}
 	postResultHangRemediation = []string{
 		"The agent emitted its terminal result event, but the CLI process did not exit within the post-result grace period and was terminated.",
 		"Inspect the run log around '# result_received=' and '# post_result_terminated=' to review what the agent reported before hanging.",

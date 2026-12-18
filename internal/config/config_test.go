@@ -550,6 +550,9 @@ func TestLoadApp_AgentPrecheckDefaults(t *testing.T) {
 	if cfg.Agent.PostResultGraceSeconds != 10 {
 		t.Errorf("PostResultGraceSeconds = %d, want 10", cfg.Agent.PostResultGraceSeconds)
 	}
+	if cfg.Agent.MaxRunDurationMinutes != 240 {
+		t.Errorf("MaxRunDurationMinutes = %d, want 240", cfg.Agent.MaxRunDurationMinutes)
+	}
 	if cfg.Agent.RequireBypassPermissions == nil {
 		t.Fatal("RequireBypassPermissions is nil, want non-nil pointer to true")
 	}
@@ -566,7 +569,7 @@ func TestLoadApp_AgentPrecheckExplicitFalse(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 
-	cfgWithFalse := "server:\n  listen: \":9999\"\nauth:\n  method: local\n  session_ttl: 24h\nprojects_dir: " + filepath.Join(dir, "projects") + "\ndata_dir: " + filepath.Join(dir, "data") + "\nagent:\n  init_event_timeout_seconds: 30\n  require_bypass_permissions: false\n"
+	cfgWithFalse := "server:\n  listen: \":9999\"\nauth:\n  method: local\n  session_ttl: 24h\nprojects_dir: " + filepath.Join(dir, "projects") + "\ndata_dir: " + filepath.Join(dir, "data") + "\nagent:\n  init_event_timeout_seconds: 30\n  require_bypass_permissions: false\n  post_result_grace_seconds: 25\n  max_run_duration_minutes: 90\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgWithFalse), 0o600); err != nil {
 		t.Fatalf("writing config: %v", err)
 	}
@@ -578,6 +581,12 @@ func TestLoadApp_AgentPrecheckExplicitFalse(t *testing.T) {
 
 	if cfg.Agent.InitEventTimeoutSeconds != 30 {
 		t.Errorf("InitEventTimeoutSeconds = %d, want 30", cfg.Agent.InitEventTimeoutSeconds)
+	}
+	if cfg.Agent.PostResultGraceSeconds != 25 {
+		t.Errorf("PostResultGraceSeconds = %d, want 25", cfg.Agent.PostResultGraceSeconds)
+	}
+	if cfg.Agent.MaxRunDurationMinutes != 90 {
+		t.Errorf("MaxRunDurationMinutes = %d, want 90", cfg.Agent.MaxRunDurationMinutes)
 	}
 	if cfg.Agent.RequireBypassPermissions == nil {
 		t.Fatal("RequireBypassPermissions is nil, want non-nil pointer to false")

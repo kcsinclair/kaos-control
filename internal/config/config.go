@@ -95,6 +95,12 @@ type AppAgentConfig struct {
 	// CLI subprocess to exit after emitting its terminal result event before
 	// terminating it and recording failure_reason="post_result_hang". Default: 10.
 	PostResultGraceSeconds int `yaml:"post_result_grace_seconds,omitempty"`
+
+	// MaxRunDurationMinutes is the app-level hard ceiling (in minutes) applied
+	// to every agent run — including agents configured with timeout_minutes: 0
+	// — so a hung subprocess can never hold a max_concurrent_agents slot and
+	// lineage lock forever. Default: 240 (4 hours).
+	MaxRunDurationMinutes int `yaml:"max_run_duration_minutes,omitempty"`
 }
 
 func defaultApp() App {
@@ -117,6 +123,7 @@ func defaultApp() App {
 			RequireBypassPermissions:   &requireBypass,
 			ModelLoadingTimeoutSeconds: 60,
 			PostResultGraceSeconds:     10,
+			MaxRunDurationMinutes:      240,
 		},
 	}
 }
@@ -293,6 +300,9 @@ func validateApp(cfg *App) error {
 	}
 	if cfg.Agent.PostResultGraceSeconds <= 0 {
 		cfg.Agent.PostResultGraceSeconds = 10
+	}
+	if cfg.Agent.MaxRunDurationMinutes <= 0 {
+		cfg.Agent.MaxRunDurationMinutes = 240
 	}
 
 	seenOllama := make(map[string]bool, len(cfg.OllamaInstances))
@@ -616,7 +626,7 @@ type AgentConfig struct {
 	MaxToolIterations int               `yaml:"max_tool_iterations,omitempty"`
 	Endpoint          string            `yaml:"endpoint,omitempty"`
 	AllowedPaths      []string          `yaml:"allowed_write_paths,omitempty"`
-	TimeoutMinutes    int               `yaml:"timeout_minutes,omitempty"` // 0 = no timeout
+	TimeoutMinutes    int               `yaml:"timeout_minutes,omitempty"` // 0 = use app-level agent.max_run_duration_minutes ceiling
 	GitIdentity       GitIdentity       `yaml:"git_identity"`
 	PromptTemplates   map[string]string `yaml:"prompt_templates,omitempty"` // role -> template
 	// Status lifecycle: set target artifact status at run start/end.
