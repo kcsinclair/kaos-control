@@ -303,6 +303,7 @@ export type FailureReason =
   | 'turn_token_ceiling'
   | 'max_iterations_reached'
   | 'auth_error'
+  | 'insufficient_credits'
   | 'timeout'
   | 'permission_mode_default'
   | 'precheck_timeout'

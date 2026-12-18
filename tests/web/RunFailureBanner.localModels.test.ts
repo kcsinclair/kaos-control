@@ -53,7 +53,7 @@ async function mountBanner(props: Record<string, unknown>) {
 }
 
 describe('RunFailureBanner — local-model failure taxonomy', () => {
-  it('covers all 9 structured failure reason codes with defined copy', () => {
+  it('covers all 10 structured failure reason codes with defined copy', () => {
     expect(ALL_REASONS.sort()).toEqual(
       [
         'tools_unsupported',
@@ -64,6 +64,7 @@ describe('RunFailureBanner — local-model failure taxonomy', () => {
         'turn_token_ceiling',
         'max_iterations_reached',
         'auth_error',
+        'insufficient_credits',
         'timeout',
       ].sort(),
     )

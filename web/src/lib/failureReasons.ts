@@ -86,6 +86,16 @@ export const FAILURE_REASON_INFO: Partial<Record<FailureReason, FailureReasonInf
     explanation: () => 'The upstream provider rejected the API key or credentials (HTTP 401/403).',
     remediation: ['Verify the configured API key in Provider Settings.'],
   },
+  insufficient_credits: {
+    heading: 'Provider account is out of credit',
+    explanation: (_details, providerName) =>
+      `${providerName ? `\`${providerName}\`` : 'The provider'} refused the request because the account does not have enough credit (HTTP 402).`,
+    remediation: [
+      'Add credit to the provider account, or raise the spending limit on the API key.',
+      'If the account still has credit, wait for other in-flight requests to finish, or run fewer agents at once.',
+      'Switch this agent to another provider to keep working now.',
+    ],
+  },
   timeout: {
     heading: 'Agent run timed out',
     explanation: () => 'The run exceeded its configured timeout_minutes.',
@@ -114,6 +124,7 @@ export const SWITCHOVER_REASONS = [
   'overloaded',
   'unreachable',
   'auth_error',
+  'insufficient_credits',
   'provider_disconnected',
   'model_not_found',
   'model_unloaded',
@@ -132,6 +143,7 @@ export const SWITCHOVER_REASON_LABELS: Record<SwitchoverReasonCode, string> = {
   overloaded: 'Provider overloaded (HTTP 529)',
   unreachable: 'Provider unreachable (connection refused, 502/503/504)',
   auth_error: 'Authentication failed (401/403)',
+  insufficient_credits: 'Out of credit (402)',
   provider_disconnected: 'Mid-stream disconnect',
   model_not_found: 'Model not found on provider',
   model_unloaded: 'Model failed to load',

@@ -13,7 +13,11 @@ const authStore = useAuthStore()
 const ui = useUiStore()
 const now = useNow()
 
-// The job that triggered the rate-limit pause: handleRateLimit (dispatcher.go)
+// Pauses caused by the provider, where switching provider is a way out.
+const isProviderPause = (reason?: string | null) =>
+  reason === 'rate_limit' || reason === 'insufficient_credits'
+
+// The job that triggered the provider pause: handleRateLimit (dispatcher.go)
 // marks it failed and re-enqueues a fresh job for the same agent at the head
 // of the pending queue, so that's the most reliable live signal of "which
 // agent needs switching". Fall back to the most recent rate_limit failure
@@ -21,7 +25,7 @@ const now = useNow()
 // where no job was re-enqueued.
 const failedJob = computed(() => {
   if (queueStore.snapshot.pending.length) return queueStore.snapshot.pending[0]
-  return queueStore.snapshot.recent.find((j) => j.reason === 'rate_limit') ?? null
+  return queueStore.snapshot.recent.find((j) => isProviderPause(j.reason)) ?? null
 })
 
 const showSwitchModal = ref(false)
@@ -35,6 +39,7 @@ const canResume = computed(() => {
 const pauseReasonLabel = computed(() => {
   const r = queueStore.snapshot.pause_reason
   if (r === 'rate_limit') return 'Rate limit reached'
+  if (r === 'insufficient_credits') return 'Provider account out of credit'
   if (r === 'manual') return 'Manually paused'
   return 'Paused'
 })
@@ -95,7 +100,7 @@ async function handleSwitchedAndResume() {
     </div>
     <div v-if="canResume" class="pause-banner-actions">
       <button
-        v-if="queueStore.snapshot.pause_reason === 'rate_limit' && failedJob"
+        v-if="isProviderPause(queueStore.snapshot.pause_reason) && failedJob"
         class="btn-switch-resume"
         @click="showSwitchModal = true"
       >Switch Provider &amp; Resume</button>

@@ -23,7 +23,7 @@ export interface QueueSnapshot {
   recent: QueueJob[]
   paused: boolean
   paused_until: string | null
-  pause_reason: 'rate_limit' | 'manual' | null
+  pause_reason: 'rate_limit' | 'insufficient_credits' | 'manual' | null
 }
 
 export const listQueue = () => api.get<QueueSnapshot>('/queue')

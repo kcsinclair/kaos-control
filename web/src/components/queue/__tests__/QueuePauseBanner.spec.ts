@@ -57,6 +57,15 @@ describe('QueuePauseBanner — switch provider & resume', () => {
     expect(btn).toBeTruthy()
   })
 
+  it('names an out-of-credit pause and offers the provider switch', () => {
+    setManagerRole()
+    pausedForRateLimit().snapshot.pause_reason = 'insufficient_credits'
+
+    const wrapper = mount(QueuePauseBanner)
+    expect(wrapper.text()).toContain('Provider account out of credit')
+    expect(wrapper.text()).toContain('Switch Provider & Resume')
+  })
+
   it('does not show the button when paused manually', () => {
     setManagerRole()
     const queue = useQueueStore()

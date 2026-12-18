@@ -116,7 +116,7 @@ export const useQueueStore = defineStore('queue', () => {
         case 'queue.paused': {
           snapshot.value.paused = true
           snapshot.value.paused_until = (p.paused_until as string | null) ?? null
-          snapshot.value.pause_reason = (p.pause_reason as 'rate_limit' | 'manual' | null) ?? null
+          snapshot.value.pause_reason = (p.pause_reason as 'rate_limit' | 'insufficient_credits' | 'manual' | null) ?? null
           break
         }
         case 'queue.resumed': {
