@@ -1,7 +1,7 @@
 ---
 title: CLI Commands for Artifacts, Questions, Releases and Project Health
 type: requirement
-status: approved
+status: planning
 lineage: cli-artifacts-and-project-tools
 created: "2026-12-16T12:00:00Z"
 priority: normal
