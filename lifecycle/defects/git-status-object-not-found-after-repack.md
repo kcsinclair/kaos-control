@@ -1,7 +1,7 @@
 ---
 title: 'End-of-run "git status failed: object not found" after the repository is repacked, so the run is never committed'
 type: defect
-status: approved
+status: in-development
 lineage: git-status-object-not-found-after-repack
 created: "2026-12-18T12:17:42+10:00"
 priority: high
