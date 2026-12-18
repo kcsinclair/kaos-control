@@ -15,8 +15,8 @@ func TestSwitchoverReasons_NoDuplicates(t *testing.T) {
 			t.Error("empty reason in SwitchoverReasons")
 		}
 	}
-	if len(SwitchoverReasons) != 12 {
-		t.Errorf("expected 12 canonical reasons (FR-2.3 table), got %d: %v", len(SwitchoverReasons), SwitchoverReasons)
+	if len(SwitchoverReasons) != 13 {
+		t.Errorf("expected 13 canonical reasons (FR-2.3 table plus insufficient_credits), got %d: %v", len(SwitchoverReasons), SwitchoverReasons)
 	}
 }
 
@@ -32,6 +32,8 @@ func TestDefaultSwitchoverAction(t *testing.T) {
 		{string(RateLimitKindUnreachable), true, SwitchoverActionFailover},
 		{FailureReasonAuthError, true, SwitchoverActionFailover},
 		{FailureReasonAuthError, false, SwitchoverActionPauseQueue},
+		{FailureReasonInsufficientCredits, true, SwitchoverActionFailover},
+		{FailureReasonInsufficientCredits, false, SwitchoverActionPauseQueue},
 		{FailureReasonProviderDisconnected, true, SwitchoverActionRetryInPlace},
 		{FailureReasonProviderDisconnected, false, SwitchoverActionRetryInPlace},
 		{FailureReasonModelNotFound, true, SwitchoverActionFailRun},

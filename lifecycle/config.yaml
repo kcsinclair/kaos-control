@@ -205,10 +205,11 @@ agents:
   - name: requirements-analyst
     role:
       - analyst
-    provider: openrouter
-    driver: openai-compatible
+    #provider: openrouter
+    #driver: openai-compatible
     #model: anthropic/claude-opus-5
     model: google/gemini-3.8-flash
+    driver: gemini-cli
     max_tool_iterations: 500
     #driver: claude-mediated
     #model: opus
@@ -287,10 +288,11 @@ agents:
   - name: planning-analyst
     role:
       - analyst
-    provider: openrouter
-    driver: openai-compatible
+    #provider: openrouter
+    #driver: openai-compatible
     #model: anthropic/claude-opus-5
-    model: google/gemini-3.8-flash
+    #model: google/gemini-3.8-flash
+    driver: gemini-cli
     max_tool_iterations: 500
     #driver: claude-code-cli
     #model: opus
@@ -353,10 +355,12 @@ agents:
   - name: backend-developer
     role:
       - backend-developer
-    provider: openrouter
-    driver: openai-compatible
+    #provider: openrouter
+    #driver: openai-compatible
     #model: anthropic/claude-sonnet-5
-    model: google/gemini-3.8-flash
+    #model: google/gemini-4-neon
+    driver: gemini-cli
+    model: gemini-4-neon
     max_tool_iterations: 500
     #driver: claude-code-cli
     #model: sonnet
@@ -415,10 +419,12 @@ agents:
   - name: frontend-developer
     role:
       - frontend-developer
-    provider: openrouter
-    driver: openai-compatible
+    #provider: openrouter
+    #driver: openai-compatible
     #model: anthropic/claude-sonnet-5
-    model: google/gemini-3.8-flash
+    #model: google/gemini-4-neon
+    driver: gemini-cli
+    model: gemini-4-neon
     max_tool_iterations: 500
     #driver: claude-code-cli
     #model: sonnet
@@ -476,10 +482,12 @@ agents:
   - name: test-developer
     role:
       - test-developer
-    provider: openrouter
-    driver: openai-compatible
+    #provider: openrouter
+    #driver: openai-compatible
     #model: anthropic/claude-sonnet-5
-    model: google/gemini-3.8-flash
+    #model: google/gemini-4-neon
+    driver: gemini-cli
+    model: gemini-4-neon
     max_tool_iterations: 500
     #driver: claude-code-cli
     #model: sonnet
@@ -540,9 +548,12 @@ agents:
   - name: qa
     role:
       - qa
-    provider: openrouter
-    driver: openai-compatible
-    model: openai/gpt-oss-120b
+    #provider: openrouter
+    #driver: openai-compatible
+    #model: anthropic/claude-sonnet-5
+    #model: google/gemini-4-neon
+    driver: gemini-cli
+    model: gemini-4-hydrogen
     max_tool_iterations: 500
     #provider: leia-llamacpp
     #driver: openai-compatible
@@ -659,9 +670,11 @@ agents:
   - name: qa-or
     role:
       - qa
-    provider: openrouter
-    driver: openai-compatible
-    model: google/gemma-4-31b-it
+    #provider: openrouter
+    #driver: openai-compatible
+    #model: google/gemma-4-31b-it
+    driver: gemini-cli
+    model: gemini-4-hydrogen
     max_tool_iterations: 100
     timeout_minutes: 30          # 0 is silently 10m on this driver — set it explicitly
     bash_allowlist:
@@ -774,10 +787,12 @@ agents:
   - name: tech-writer
     role:
       - tech-writer
-    provider: openrouter
-    driver: openai-compatible
+    #provider: openrouter
+    #driver: openai-compatible
     #model: anthropic/claude-sonnet-5
-    model: google/gemini-3.8-flash
+    #model: google/gemini-4-neon
+    driver: gemini-cli
+    model: gemini-4-hydrogen
     max_tool_iterations: 500
     #driver: claude-code-cli
     #model: sonnet
@@ -835,9 +850,11 @@ agents:
   - name: test-runner
     role:
       - qa
-    provider: openrouter
-    driver: openai-compatible
-    model: openai/gpt-oss-120b
+    #provider: openrouter
+    #driver: openai-compatible
+    #model: openai/gpt-oss-120b
+    driver: gemini-cli
+    model: gemini-4-hydrogen
     max_tool_iterations: 100
     #driver: claude-code-cli
     #model: sonnet
@@ -905,7 +922,8 @@ agents:
     driver: inline
     provider: openrouter
     #model: anthropic/claude-sonnet-5
-    model: openai/gpt-oss-120b
+    #model: openai/gpt-oss-120b
+    model: google/gemini-4-hydrogen
     allowed_write_paths:
       - lifecycle/ideas
     prompt_templates:
@@ -993,7 +1011,8 @@ agents:
       - product-owner
     driver: inline
     provider: openrouter
-    model: openai/gpt-oss-120b
+    #model: openai/gpt-oss-120b
+    model: google/gemini-4-hydrogen
     active_status: draft
     source_types:
       - idea
@@ -1030,7 +1049,8 @@ agents:
       - product-owner
     driver: inline
     provider: openrouter
-    model: openai/gpt-oss-120b
+    #model: openai/gpt-oss-120b
+    model: google/gemini-4-hydrogen
     allowed_write_paths:
       - lifecycle/docs
     prompt_templates:

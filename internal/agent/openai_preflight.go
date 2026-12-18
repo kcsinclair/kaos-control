@@ -305,7 +305,14 @@ func executePreflightCompletion(ctx context.Context, client *http.Client, provid
 
 	if resp.StatusCode != http.StatusOK {
 		errMsg := extractErrorMessage(respBytes)
-		return nil, fmt.Errorf("provider %q returned HTTP %d: %s", provider.Name, resp.StatusCode, errMsg)
+		httpErr := fmt.Errorf("provider %q returned HTTP %d: %s", provider.Name, resp.StatusCode, errMsg)
+		// Only an out-of-credit response is classified here; other statuses
+		// keep failing the preflight as a plain error.
+		var rerr *RunError
+		if wrapped := wrapProviderHTTPError(httpErr, resp.StatusCode, respBytes); errors.As(wrapped, &rerr) && rerr.Kind == RateLimitKindInsufficientCredits {
+			return nil, wrapped
+		}
+		return nil, httpErr
 	}
 
 	var parsed openAIChatCompletionResponse

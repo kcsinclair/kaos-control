@@ -24,6 +24,7 @@ func TestClassifyHTTPFailure(t *testing.T) {
 		{"connection error (no status)", 0, RateLimitKindUnreachable, true},
 		{"529 overloaded", 529, RateLimitKindOverloaded, true},
 		{"429 rate limit", 429, RateLimitKindRateLimit, true},
+		{"402 payment required", 402, RateLimitKindInsufficientCredits, true},
 		{"502 bad gateway", 502, RateLimitKindUnreachable, true},
 		{"503 service unavailable", 503, RateLimitKindUnreachable, true},
 		{"504 gateway timeout", 504, RateLimitKindUnreachable, true},
@@ -66,6 +67,40 @@ func TestWrapHTTPError(t *testing.T) {
 	}
 	if unclassified != base {
 		t.Errorf("expected the original error unchanged, got %v", unclassified)
+	}
+}
+
+func TestWrapProviderHTTPError_InsufficientQuota(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   RateLimitKind
+	}{
+		{"OpenAI exhausted balance", 429, `{"error":{"message":"You exceeded your current quota","code":"insufficient_quota"}}`, RateLimitKindInsufficientCredits},
+		{"ordinary limit with the same wording", 429, `{"error":{"message":"You exceeded your current quota","status":"RESOURCE_EXHAUSTED"}}`, RateLimitKindRateLimit},
+	}
+	for _, c := range cases {
+		var rerr *RunError
+		if !errors.As(wrapProviderHTTPError(errors.New("boom"), c.status, []byte(c.body)), &rerr) || rerr.Kind != c.want {
+			t.Errorf("%s: got %+v, want kind %q", c.name, rerr, c.want)
+		}
+	}
+}
+
+// An account that is already empty fails in the preflight completion, before
+// any run process exists; the error must still carry its classification.
+func TestVerifyToolCapability_InsufficientCredits(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"error":{"message":"Insufficient credits","code":402}}`))
+	}))
+	defer srv.Close()
+
+	err := VerifyToolCapability(context.Background(), srv.Client(), config.Provider{Name: "p", BaseURL: srv.URL}, "m", DefaultOpenAITools())
+	var rerr *RunError
+	if !errors.As(err, &rerr) || rerr.Kind != RateLimitKindInsufficientCredits {
+		t.Fatalf("got %v, want a RunError with kind insufficient_credits", err)
 	}
 }
 

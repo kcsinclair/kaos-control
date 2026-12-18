@@ -17,13 +17,14 @@ const (
 
 // SwitchoverReasons is the canonical, complete list of failure reasons the
 // event -> action policy must cover (FR-2.1, FR-2.3): the three
-// RateLimitKind transient-failure variants, auth_error, and every
+// RateLimitKind transient-failure variants, auth_error, insufficient_credits, and every
 // FailureReason* this package classifies via ClassifyRunError.
 var SwitchoverReasons = []string{
 	string(RateLimitKindRateLimit),
 	string(RateLimitKindOverloaded),
 	string(RateLimitKindUnreachable),
 	FailureReasonAuthError,
+	FailureReasonInsufficientCredits,
 	FailureReasonProviderDisconnected,
 	FailureReasonModelNotFound,
 	FailureReasonModelUnloaded,
@@ -37,7 +38,7 @@ var SwitchoverReasons = []string{
 // DefaultSwitchoverAction returns the FR-2.3 default action for reason,
 // given whether automated switchover is enabled project-wide:
 //   - the transient, provider-account-scoped reasons (rate_limit, overloaded,
-//     unreachable, auth_error) default to "failover" when automated
+//     unreachable, auth_error, insufficient_credits) default to "failover" when automated
 //     switchover is enabled, else "pause_queue";
 //   - provider_disconnected defaults to "retry_in_place" (bounded, see
 //     Milestone 5) regardless of automated switchover;
@@ -45,7 +46,7 @@ var SwitchoverReasons = []string{
 //     since a different provider would not help.
 func DefaultSwitchoverAction(reason string, automatedSwitchoverEnabled bool) string {
 	switch reason {
-	case string(RateLimitKindRateLimit), string(RateLimitKindOverloaded), string(RateLimitKindUnreachable), FailureReasonAuthError:
+	case string(RateLimitKindRateLimit), string(RateLimitKindOverloaded), string(RateLimitKindUnreachable), FailureReasonAuthError, FailureReasonInsufficientCredits:
 		if automatedSwitchoverEnabled {
 			return SwitchoverActionFailover
 		}

@@ -26,6 +26,8 @@ func TestClassifyRunError(t *testing.T) {
 		{"context deadline exceeded", context.DeadlineExceeded, "", FailureReasonTimeout},
 		{"RunError wrapping HTTP 503", &RunError{Err: fmt.Errorf(`provider "local" returned HTTP 503: model still loading`), Kind: RateLimitKindUnreachable}, "", FailureReasonModelUnloaded},
 		{"RunError unreachable kind", &RunError{Err: fmt.Errorf("dial tcp: connection refused"), Kind: RateLimitKindUnreachable}, "", FailureReasonEndpointUnreachable},
+		{"RunError insufficient credits", wrapHTTPError(fmt.Errorf(`provider "openrouter" returned HTTP 402: This request would exceed your available credits`), 402), "", FailureReasonInsufficientCredits},
+		{"402 in stderr", nil, `provider "openrouter" returned HTTP 402: add credits`, FailureReasonInsufficientCredits},
 		{"401 in stderr", nil, "provider returned HTTP 401 unauthorized", FailureReasonAuthError},
 		{"context length exceeded text", nil, "error: this model's maximum context length is 4096 tokens", FailureReasonContextWindowExceeded},
 		{"turn token ceiling text", nil, `"finish_reason":"length"`, FailureReasonTurnTokenCeiling},

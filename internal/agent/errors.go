@@ -27,6 +27,7 @@ const (
 	FailureReasonMaxIterationsReached = "max_iterations_reached"
 	FailureReasonAuthError            = "auth_error"
 	FailureReasonTimeout              = "timeout"
+	FailureReasonInsufficientCredits  = "insufficient_credits"
 )
 
 // ErrMaxIterationsReached indicates the openai-compatible driver hit its
@@ -96,6 +97,12 @@ var (
 	authErrorFailureRemediation = []string{
 		"The provider rejected the request as unauthorized (401/403).",
 		"Verify the provider's 'api_key' is set and has not expired or been revoked.",
+	}
+	insufficientCreditsRemediation = []string{
+		"The provider account has run out of credit (HTTP 402 or insufficient_quota).",
+		"Add credit to the provider account, or raise the spending limit on this API key.",
+		"If the account still has some credit, other requests in flight may have reserved it: wait for them to finish, or run fewer agents at once.",
+		"To keep working now, switch this agent to another provider.",
 	}
 	runTimeoutRemediation = []string{
 		"The run exceeded its configured timeout_minutes.",
@@ -168,6 +175,9 @@ func classifyReason(err error, stderr string) (string, []string) {
 		if strings.Contains(runErr.Error(), "HTTP 503") {
 			return FailureReasonModelUnloaded, modelUnloadedRemediation
 		}
+		if runErr.Kind == RateLimitKindInsufficientCredits {
+			return FailureReasonInsufficientCredits, insufficientCreditsRemediation
+		}
 		if runErr.Kind == RateLimitKindUnreachable {
 			return FailureReasonEndpointUnreachable, endpointUnreachableRemediation
 		}
@@ -185,6 +195,8 @@ func classifyReason(err error, stderr string) (string, []string) {
 	}
 
 	switch {
+	case containsAny(lower, "http 402", "insufficient_quota", "insufficient credits", "credit balance is too low"):
+		return FailureReasonInsufficientCredits, insufficientCreditsRemediation
 	case containsAny(lower, "401", "403", "unauthorized", "invalid api key", "invalid_api_key", "authentication failed"):
 		return FailureReasonAuthError, authErrorFailureRemediation
 	case containsAny(lower, "context_length_exceeded", "context length exceeded", "context window", "maximum context length", "exceeds the model's context", "too many tokens"):

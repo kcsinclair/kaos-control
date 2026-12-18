@@ -5,6 +5,7 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -380,8 +381,19 @@ func (d *Dispatcher) processNext(ctx context.Context) {
 	runID, err := pa.StartRun(ctx, job.AgentName, job.ArtifactPath)
 	if err != nil {
 		slog.Warn("queue: start run failed", "job_id", job.ID, "err", err)
-		_ = d.store.MarkTerminal(job.ID, StateFailed, "start_failed:"+err.Error())
-		d.broadcastJobEvent("queue.finished", job, "failed")
+		// A classified start failure (the provider account is out of credit)
+		// would hit every following job too, so apply the switchover policy
+		// instead of failing the queue one job at a time.
+		var classified interface{ FailureKind() string }
+		if errors.As(err, &classified) && classified.FailureKind() != "" {
+			// Ignore StartRun's own status commit in the partial-commit check.
+			job.StartedAt = d.cfg.clock()
+			kind := classified.FailureKind()
+			d.handleClassifiedFailure(ctx, job, pa, kind, runResult{kind: "rate_limit", rawText: err.Error(), rlKind: kind})
+		} else {
+			_ = d.store.MarkTerminal(job.ID, StateFailed, "start_failed:"+err.Error())
+			d.broadcastJobEvent("queue.finished", job, "failed")
+		}
 		if pa.Hub != nil {
 			// Unblock the watcher (so it exits cleanly), then close runDone.
 			close(runIDCh)
@@ -792,8 +804,14 @@ func (d *Dispatcher) handleRateLimit(job *Job, pa ProjectAccess, rawText, kind s
 	}
 	pausedUntil := resetTime.Add(d.cfg.resumeGrace())
 
+	// Say "out of credit" rather than "rate limit": it needs a person to act.
+	pauseReason := "rate_limit"
+	if kind == "insufficient_credits" {
+		pauseReason = kind
+	}
+
 	// 1. Mark current job failed.
-	_ = d.store.MarkTerminal(job.ID, StateFailed, "rate_limit")
+	_ = d.store.MarkTerminal(job.ID, StateFailed, pauseReason)
 
 	// 2. Re-enqueue at head if within max-attempts and no partial commit is
 	// suspected (FR-7).
@@ -818,21 +836,23 @@ func (d *Dispatcher) handleRateLimit(job *Job, pa ProjectAccess, rawText, kind s
 				"id":       requeue.ID,
 				"position": requeue.Position,
 				"attempts": requeue.Attempts,
-				"reason":   "rate_limit_retry",
+				"reason":   pauseReason + "_retry",
 			})
 		}
 	}
 
 	// 3. Pause queue.
-	_ = d.store.SetPauseState(true, pausedUntil, "rate_limit")
+	_ = d.store.SetPauseState(true, pausedUntil, pauseReason)
 	d.setPausedUntil(pausedUntil)
 	d.broadcast("queue.paused", map[string]any{
 		"paused_until": pausedUntil.Format(time.RFC3339),
+		"pause_reason": pauseReason,
 		"reset_time":   resetTime.Format(time.RFC3339),
 		"raw_text":     rawText,
 	})
 
-	slog.Info("queue: paused due to rate limit",
+	slog.Info("queue: paused after provider failure",
+		"reason", pauseReason,
 		"job_id", job.ID,
 		"reset_time", resetTime.Format(time.RFC3339),
 		"paused_until", pausedUntil.Format(time.RFC3339))

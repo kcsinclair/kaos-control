@@ -878,6 +878,14 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 		finishedAt := time.Now()
 		runRow.Status = "failed"
 		runRow.FinishedAt = &finishedAt
+		// Record why: a driver preflight can fail here (e.g. HTTP 402 from an
+		// account with no credit) before there is any process or run log.
+		runRow.StderrTail = maskSecretsInText(err.Error())
+		if reason, remediation, details := ClassifyRunError(err, "", nil); reason != "" {
+			runRow.FailureReason = &reason
+			runRow.Remediation = remediation
+			runRow.ErrorDetails = details
+		}
 		_ = m.idx.UpdateAgentRun(runRow)
 		return "", fmt.Errorf("starting process: %w", err)
 	}
@@ -1973,6 +1981,11 @@ const (
 	// openai-compatible provider — the upstream itself is unreachable,
 	// distinct from a throttling response. See classifyHTTPFailure.
 	RateLimitKindUnreachable RateLimitKind = "unreachable"
+	// RateLimitKindInsufficientCredits classifies a provider account that has
+	// run out of credit (HTTP 402, or OpenAI's 429 insufficient_quota). Unlike
+	// a rate limit it does not clear by itself: someone has to add credit or
+	// switch provider.
+	RateLimitKindInsufficientCredits RateLimitKind = FailureReasonInsufficientCredits
 )
 
 // extractRateLimitText inspects a decoded agent.progress event payload and
@@ -2032,6 +2045,9 @@ func extractRateLimitText(payload map[string]any) (rawText string, kind RateLimi
 	if evType, _ := ev["type"].(string); evType == "result" {
 		if isErr, _ := ev["is_error"].(bool); isErr {
 			result, _ := ev["result"].(string)
+			if strings.Contains(strings.ToLower(result), "credit balance is too low") {
+				return result, RateLimitKindInsufficientCredits, true
+			}
 			if result != "" && looksLikeQuotaExhausted(result) {
 				return result, classifyTransient(result), true
 			}

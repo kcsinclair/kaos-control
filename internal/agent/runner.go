@@ -2,6 +2,8 @@
 
 package agent
 
+import "bytes"
+
 // RunError wraps a driver failure with a classification the queue dispatcher
 // can act on. Only transient, potentially-recoverable failures are wrapped
 // (see classifyHTTPFailure); everything else is returned as a plain error so
@@ -14,6 +16,10 @@ type RunError struct {
 func (e *RunError) Error() string { return e.Err.Error() }
 func (e *RunError) Unwrap() error { return e.Err }
 
+// FailureKind exposes Kind as a plain string so the queue dispatcher, which
+// does not import this package, can classify an error returned by StartRun.
+func (e *RunError) FailureKind() string { return string(e.Kind) }
+
 // classifyHTTPFailure classifies an openai-compatible driver HTTP failure
 // into a RateLimitKind so the queue dispatcher can decide between an
 // automated provider failover and its standard rate-limit pause:
@@ -22,6 +28,7 @@ func (e *RunError) Unwrap() error { return e.Err }
 //     failure, TLS handshake failure, timeout) → unreachable.
 //   - statusCode == 529 (Anthropic-style overload) → overloaded.
 //   - statusCode == 429 (rate limit / quota) → rate_limit.
+//   - statusCode == 402 (payment required) → insufficient_credits.
 //   - statusCode is a gateway error (502/503/504) → unreachable — the
 //     upstream itself is down or unroutable, not merely throttling.
 //   - anything else (4xx auth/validation errors, malformed requests, etc.)
@@ -35,6 +42,8 @@ func classifyHTTPFailure(statusCode int) (kind RateLimitKind, ok bool) {
 		return RateLimitKindOverloaded, true
 	case statusCode == 429:
 		return RateLimitKindRateLimit, true
+	case statusCode == 402:
+		return RateLimitKindInsufficientCredits, true
 	case statusCode == 502 || statusCode == 503 || statusCode == 504:
 		return RateLimitKindUnreachable, true
 	default:
@@ -52,4 +61,16 @@ func wrapHTTPError(err error, statusCode int) error {
 		return err
 	}
 	return &RunError{Err: err, Kind: kind}
+}
+
+// wrapProviderHTTPError is wrapHTTPError plus the one case the status code
+// can't settle: OpenAI reports an exhausted balance as a 429 whose error
+// type/code is "insufficient_quota". It matches that code in the raw body,
+// not the message, because other providers use the same "exceeded your current
+// quota" wording for ordinary per-minute limits.
+func wrapProviderHTTPError(err error, statusCode int, body []byte) error {
+	if statusCode == 429 && bytes.Contains(body, []byte("insufficient_quota")) {
+		return &RunError{Err: err, Kind: RateLimitKindInsufficientCredits}
+	}
+	return wrapHTTPError(err, statusCode)
 }

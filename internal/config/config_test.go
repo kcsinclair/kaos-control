@@ -1978,7 +1978,7 @@ func TestEffectiveSwitchoverPolicy_CompleteByConstruction(t *testing.T) {
 	}
 	// FR-2.3 "else" columns: with automated switchover disabled, every
 	// would-be-failover reason defaults to pause_queue.
-	for _, reason := range []string{SwitchoverReasonRateLimit, SwitchoverReasonOverloaded, SwitchoverReasonUnreachable, SwitchoverReasonAuthError} {
+	for _, reason := range []string{SwitchoverReasonRateLimit, SwitchoverReasonOverloaded, SwitchoverReasonUnreachable, SwitchoverReasonAuthError, SwitchoverReasonInsufficientCredits} {
 		if eff.Actions[reason] != SwitchoverActionPauseQueue {
 			t.Errorf("reason %q: expected pause_queue when disabled, got %q", reason, eff.Actions[reason])
 		}
@@ -2005,7 +2005,7 @@ func TestEffectiveSwitchoverPolicy_EnabledDefaultsToFailover(t *testing.T) {
 	if !eff.AutomatedSwitchover {
 		t.Error("expected automated_switchover enabled")
 	}
-	for _, reason := range []string{SwitchoverReasonRateLimit, SwitchoverReasonOverloaded, SwitchoverReasonUnreachable, SwitchoverReasonAuthError} {
+	for _, reason := range []string{SwitchoverReasonRateLimit, SwitchoverReasonOverloaded, SwitchoverReasonUnreachable, SwitchoverReasonAuthError, SwitchoverReasonInsufficientCredits} {
 		if eff.Actions[reason] != SwitchoverActionFailover {
 			t.Errorf("reason %q: expected failover when enabled, got %q", reason, eff.Actions[reason])
 		}

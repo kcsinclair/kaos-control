@@ -970,6 +970,7 @@ const (
 	SwitchoverReasonTurnTokenCeiling      = "turn_token_ceiling" // #nosec G101 -- failure-reason label, not a credential
 	SwitchoverReasonMaxIterationsReached  = "max_iterations_reached"
 	SwitchoverReasonTimeout               = "timeout"
+	SwitchoverReasonInsufficientCredits   = "insufficient_credits"
 )
 
 // SwitchoverReasons is the canonical, complete list of failure reasons the
@@ -981,6 +982,7 @@ var SwitchoverReasons = []string{
 	SwitchoverReasonOverloaded,
 	SwitchoverReasonUnreachable,
 	SwitchoverReasonAuthError,
+	SwitchoverReasonInsufficientCredits,
 	SwitchoverReasonProviderDisconnected,
 	SwitchoverReasonModelNotFound,
 	SwitchoverReasonModelUnloaded,
@@ -1013,7 +1015,7 @@ func isKnownSwitchoverReason(reason string) bool {
 // given whether automated switchover is enabled project-wide.
 func defaultSwitchoverAction(reason string, automatedSwitchoverEnabled bool) string {
 	switch reason {
-	case SwitchoverReasonRateLimit, SwitchoverReasonOverloaded, SwitchoverReasonUnreachable, SwitchoverReasonAuthError:
+	case SwitchoverReasonRateLimit, SwitchoverReasonOverloaded, SwitchoverReasonUnreachable, SwitchoverReasonAuthError, SwitchoverReasonInsufficientCredits:
 		if automatedSwitchoverEnabled {
 			return SwitchoverActionFailover
 		}

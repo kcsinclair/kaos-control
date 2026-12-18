@@ -128,10 +128,10 @@ type openAIStreamUsage struct {
 }
 
 type openAIStreamChunk struct {
-	ID      string             `json:"id"`
-	Model   string             `json:"model,omitempty"`
+	ID      string               `json:"id"`
+	Model   string               `json:"model,omitempty"`
 	Choices []openAIStreamChoice `json:"choices"`
-	Usage   *openAIStreamUsage `json:"usage,omitempty"`
+	Usage   *openAIStreamUsage   `json:"usage,omitempty"`
 }
 
 // isOpenRouterProvider reports whether the provider is OpenRouter.
@@ -618,7 +618,7 @@ func (d *OpenAICompatibleDriver) Start(ctx context.Context, run Run) (Process, e
 					rb.Write([]byte(mask(errMsg)))
 					writeLog("# error: " + errMsg)
 					emitResultEvent("failure", true, errMsg)
-					doneCh <- wrapHTTPError(fmt.Errorf("%s", errMsg), resp.StatusCode)
+					doneCh <- wrapProviderHTTPError(fmt.Errorf("%s", errMsg), resp.StatusCode, respBody)
 					return
 				}
 
