@@ -454,6 +454,12 @@ func scanLifecycleMarkdown(projectRoot, lcAbs string, ignorePatterns []string) (
 		resolvedRoot = filepath.Clean(projectRoot)
 	}
 
+	rootFS, err := os.OpenRoot(resolvedRoot)
+	if err != nil {
+		return nil, fmt.Errorf("lint: opening project root: %w", err)
+	}
+	defer rootFS.Close()
+
 	var out []*parsedFile
 	err = filepath.WalkDir(lcAbs, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -486,7 +492,7 @@ func scanLifecycleMarkdown(projectRoot, lcAbs string, ignorePatterns []string) (
 		if serr != nil {
 			return nil
 		}
-		raw, rerr := os.ReadFile(abs)
+		raw, rerr := rootFS.ReadFile(relSlash)
 		if rerr != nil {
 			return nil
 		}
