@@ -1,7 +1,7 @@
 ---
 title: '"Awaiting operator decision" banner never shows: job ID compared with run ID'
 type: defect
-status: approved
+status: in-development
 lineage: partial-commit-banner-never-shows
 created: "2026-12-18T07:37:39+10:00"
 priority: high
