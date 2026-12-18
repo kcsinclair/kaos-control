@@ -132,6 +132,262 @@ func TestWriteADR0001_IsIdempotent(t *testing.T) {
 	if !strings.Contains(content, "created:") {
 		t.Errorf("expected a created: field in the ADR frontmatter, got:\n%s", content)
 	}
+	if !strings.Contains(content, architecture.SelectionADRLabel) {
+		t.Errorf("expected %q label in selection ADR frontmatter, got:\n%s", architecture.SelectionADRLabel, content)
+	}
+}
+
+func TestWriteADR0001_DoesNotCollideWithUnrelatedADR0001(t *testing.T) {
+	root := t.TempDir()
+	unrelatedPath := filepath.Join(root, "lifecycle/architecture/decisions/adr-0001-no-header-based-client-ip-trust.md")
+	unrelatedContent := "---\ntitle: No header-based client IP trust\ntype: adr\nstatus: draft\nlabels:\n  - security\n---\n\nSecurity decision.\n"
+	if err := os.MkdirAll(filepath.Dir(unrelatedPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unrelatedPath, []byte(unrelatedContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	path1, err := architecture.WriteADR0001(root, "Modular Monolith", "Go + Vue", "Q: why? A: because.", []string{"Microservices"})
+	if err != nil {
+		t.Fatalf("first WriteADR0001: %v", err)
+	}
+	wantPath := "lifecycle/architecture/decisions/adr-0002-adopt-modular-monolith.md"
+	if path1 != wantPath {
+		t.Fatalf("first WriteADR0001 path = %q, want %q", path1, wantPath)
+	}
+
+	// Unrelated adr-0001 must remain completely untouched.
+	if got := readFile(t, unrelatedPath); got != unrelatedContent {
+		t.Errorf("unrelated adr-0001 was modified:\ngot:\n%s\nwant:\n%s", got, unrelatedContent)
+	}
+
+	// Re-running WriteADR0001 must be idempotent on adr-0002 (no adr-0003).
+	path2, err := architecture.WriteADR0001(root, "Modular Monolith", "Go + Vue", "Q: updated? A: yes.", nil)
+	if err != nil {
+		t.Fatalf("second WriteADR0001: %v", err)
+	}
+	if path2 != path1 {
+		t.Errorf("second WriteADR0001 path = %q, want %q", path2, path1)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "lifecycle/architecture/decisions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 ADRs (unrelated adr-0001 + selection adr-0002), got %d", len(entries))
+	}
+}
+
+func TestWriteADR0001_UpgradesLegacySelectionADRInPlace(t *testing.T) {
+	root := t.TempDir()
+	legacyPath := filepath.Join(root, "lifecycle/architecture/decisions/adr-0001-adopt-modular-monolith.md")
+	legacyContent := "---\ntitle: Adopt Modular Monolith with Go + Vue\ntype: adr\nstatus: approved\ncreated: \"2026-08-01T00:00:00Z\"\n---\n\nOld Q&A.\n"
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, []byte(legacyContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gotPath, err := architecture.WriteADR0001(root, "Modular Monolith", "Go + Vue", "New Q&A.", nil)
+	if err != nil {
+		t.Fatalf("WriteADR0001: %v", err)
+	}
+	wantPath := "lifecycle/architecture/decisions/adr-0001-adopt-modular-monolith.md"
+	if gotPath != wantPath {
+		t.Fatalf("got %q, want %q", gotPath, wantPath)
+	}
+	content := readFile(t, legacyPath)
+	if !strings.Contains(content, architecture.SelectionADRLabel) {
+		t.Errorf("expected upgraded ADR to carry %q label:\n%s", architecture.SelectionADRLabel, content)
+	}
+	if !strings.Contains(content, "2026-08-01T00:00:00Z") {
+		t.Errorf("expected existing created timestamp to be preserved:\n%s", content)
+	}
+}
+
+func TestWriteADR0001_ReauthorReadoptPreservesSupersedes(t *testing.T) {
+	root := t.TempDir()
+	firstRel, err := architecture.WriteADR0001(root, "Modular Monolith", "Go + Vue", "Q1", nil)
+	if err != nil {
+		t.Fatalf("WriteADR0001: %v", err)
+	}
+	readoptRel, err := architecture.CreateADR(root, architecture.ADRRequest{
+		Slug:   "readopt-static-site",
+		Title:  "Re-adopt Static Site with Static HTML",
+		Status: "approved",
+		Labels: []string{architecture.SelectionADRLabel},
+		Body:   "## Selection Q&A\n\nQ2\n\nSupersedes: [" + filepath.Base(firstRel) + "](" + filepath.Base(firstRel) + ")\n",
+	})
+	if err != nil {
+		t.Fatalf("CreateADR readopt: %v", err)
+	}
+	if err := architecture.Supersede(root, firstRel, readoptRel); err != nil {
+		t.Fatalf("Supersede: %v", err)
+	}
+
+	gotPath, err := architecture.WriteADR0001(root, "Static Site", "Static HTML", "## Selection Q&A\n\nQ2 updated", nil)
+	if err != nil {
+		t.Fatalf("WriteADR0001 reauthor: %v", err)
+	}
+	if gotPath != readoptRel {
+		t.Fatalf("expected re-author of %q, got %q", readoptRel, gotPath)
+	}
+	content := readFile(t, filepath.Join(root, readoptRel))
+	if !strings.Contains(content, "title: Re-adopt Static Site with Static HTML") {
+		t.Errorf("expected Re-adopt title preserved, got:\n%s", content)
+	}
+	if !strings.Contains(content, "Supersedes: ["+filepath.Base(firstRel)+"]") {
+		t.Errorf("expected Supersedes link preserved, got:\n%s", content)
+	}
+}
+
+func TestFindLatestSelectionADR(t *testing.T) {
+	t.Run("empty dir returns empty", func(t *testing.T) {
+		root := t.TempDir()
+		got, err := architecture.FindLatestSelectionADR(root)
+		if err != nil || got != "" {
+			t.Fatalf("got (%q, %v), want (\"\", nil)", got, err)
+		}
+	})
+
+	t.Run("ignores unrelated adr-0001 and draft adopt-postgres", func(t *testing.T) {
+		root := t.TempDir()
+		if _, err := architecture.CreateADR(root, architecture.ADRRequest{
+			Slug:   "no-header-based-client-ip-trust",
+			Title:  "No header-based client IP trust",
+			Status: "draft",
+			Labels: []string{"security"},
+			Body:   "Body.",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := architecture.CreateADR(root, architecture.ADRRequest{
+			Slug:   "adopt-postgres",
+			Title:  "Adopt Postgres",
+			Status: "draft",
+			Body:   "Body.",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := architecture.FindLatestSelectionADR(root)
+		if err != nil || got != "" {
+			t.Fatalf("got (%q, %v), want (\"\", nil)", got, err)
+		}
+	})
+
+	t.Run("returns highest active selection ADR ignoring unrelated higher ADRs", func(t *testing.T) {
+		root := t.TempDir()
+		// adr-0001: unrelated
+		if _, err := architecture.CreateADR(root, architecture.ADRRequest{
+			Slug:   "no-header-ip",
+			Title:  "No header IP",
+			Status: "approved",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// adr-0002: first selection (will be superseded)
+		sel1, err := architecture.CreateADR(root, architecture.ADRRequest{
+			Slug:   "adopt-monolith",
+			Title:  "Adopt Monolith with Go",
+			Status: "approved",
+			Labels: []string{architecture.SelectionADRLabel},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// adr-0003: second selection (active)
+		sel2, err := architecture.CreateADR(root, architecture.ADRRequest{
+			Slug:   "readopt-static-site",
+			Title:  "Re-adopt Static Site with HTML",
+			Status: "approved",
+			Labels: []string{architecture.SelectionADRLabel},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := architecture.Supersede(root, sel1, sel2); err != nil {
+			t.Fatal(err)
+		}
+		// adr-0004: unrelated higher-numbered ADR
+		if _, err := architecture.CreateADR(root, architecture.ADRRequest{
+			Slug:   "pure-go-sqlite",
+			Title:  "Pure-Go SQLite",
+			Status: "approved",
+			Labels: []string{"architecture"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := architecture.FindLatestSelectionADR(root)
+		if err != nil {
+			t.Fatalf("FindLatestSelectionADR: %v", err)
+		}
+		if got != sel2 {
+			t.Errorf("got %q, want %q", got, sel2)
+		}
+	})
+
+	t.Run("back-compat detects legacy unlabeled greenfield and readopt ADRs", func(t *testing.T) {
+		root := t.TempDir()
+		decisionsDir := filepath.Join(root, "lifecycle/architecture/decisions")
+		if err := os.MkdirAll(decisionsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Unrelated adr-0001
+		if err := os.WriteFile(filepath.Join(decisionsDir, "adr-0001-no-header-ip.md"),
+			[]byte("---\ntitle: No header IP\ntype: adr\nstatus: approved\n---\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Pre-marker retrofitted readopt adr-0002 (matches kaos-control repo state)
+		if err := os.WriteFile(filepath.Join(decisionsDir, "adr-0002-readopt-modular-monolith.md"),
+			[]byte("---\ntitle: Re-adopt Modular Monolith with Go + Vue\ntype: adr\nstatus: approved\n---\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got, err := architecture.FindLatestSelectionADR(root)
+		if err != nil {
+			t.Fatalf("FindLatestSelectionADR: %v", err)
+		}
+		want := "lifecycle/architecture/decisions/adr-0002-readopt-modular-monolith.md"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("all selection ADRs superseded returns empty", func(t *testing.T) {
+		root := t.TempDir()
+		if _, err := architecture.CreateADR(root, architecture.ADRRequest{
+			Slug:   "adopt-monolith",
+			Title:  "Adopt Monolith with Go",
+			Status: "superseded",
+			Labels: []string{architecture.SelectionADRLabel},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := architecture.FindLatestSelectionADR(root)
+		if err != nil || got != "" {
+			t.Fatalf("got (%q, %v), want (\"\", nil)", got, err)
+		}
+	})
+}
+
+func TestCreateADR_StampsLabelsWhenProvided(t *testing.T) {
+	root := t.TempDir()
+	relPath, err := architecture.CreateADR(root, architecture.ADRRequest{
+		Slug:   "readopt-monolith",
+		Title:  "Re-adopt Monolith with Go",
+		Status: "approved",
+		Labels: []string{architecture.SelectionADRLabel},
+		Body:   "Body.",
+	})
+	if err != nil {
+		t.Fatalf("CreateADR: %v", err)
+	}
+	content := readFile(t, filepath.Join(root, relPath))
+	if !strings.Contains(content, "labels:") || !strings.Contains(content, architecture.SelectionADRLabel) {
+		t.Errorf("expected labels with %q, got:\n%s", architecture.SelectionADRLabel, content)
+	}
 }
 
 func TestCreateADR_DefaultStatusIsDraftWhenEmpty(t *testing.T) {
