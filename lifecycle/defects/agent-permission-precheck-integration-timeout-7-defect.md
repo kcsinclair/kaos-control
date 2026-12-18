@@ -1,7 +1,7 @@
 ---
 title: TestAgentPrecheck integration tests hang and timeout suite
 type: defect
-status: approved
+status: in-development
 lineage: agent-permission-precheck
 parent: lifecycle/tests/agent-permission-precheck-6-test.md
 labels: [defect]
