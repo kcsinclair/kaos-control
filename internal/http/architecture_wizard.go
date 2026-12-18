@@ -33,7 +33,8 @@ func (s *Server) projectRuntimeDir(p *project.Project) string {
 
 // priorRunInfo reports whether the Architecture Wizard has already run in
 // this project (FR-2), by scanning lifecycle/architecture/ for a promoted
-// architecture/tech-stack, architecture-summary.md, and adr-0001-*.md.
+// architecture/tech-stack, architecture-summary.md, and the most-recent
+// active architecture-selection ADR.
 type priorRunInfo struct {
 	Detected     bool   `json:"detected"`
 	Architecture string `json:"architecture,omitempty"`
@@ -75,14 +76,11 @@ func detectPriorRun(projectRoot string) (priorRunInfo, error) {
 		}
 	}
 
-	if decisions, derr := os.ReadDir(filepath.Join(archDirAbs, "decisions")); derr == nil {
-		for _, e := range decisions {
-			if !e.IsDir() && strings.HasPrefix(e.Name(), "adr-0001-") && strings.HasSuffix(e.Name(), ".md") {
-				pr.ADRPath = path.Join("lifecycle/architecture/decisions", e.Name())
-				break
-			}
-		}
+	adrPath, err := architecture.FindLatestSelectionADR(projectRoot)
+	if err != nil {
+		return pr, err
 	}
+	pr.ADRPath = adrPath
 
 	pr.Detected = pr.Architecture != "" || pr.TechStack != "" || pr.SummaryPath != "" || pr.ADRPath != ""
 	return pr, nil
@@ -383,6 +381,7 @@ func (s *Server) handleCommitArchitectureWizard(w http.ResponseWriter, r *http.R
 			Slug:   "readopt-" + archItem.Slug,
 			Title:  fmt.Sprintf("Re-adopt %s with %s", archItem.Title, stackItem.Title),
 			Status: "approved",
+			Labels: []string{architecture.SelectionADRLabel},
 			Body:   body,
 		})
 		if err == nil && prior.ADRPath != "" {
@@ -390,7 +389,7 @@ func (s *Server) handleCommitArchitectureWizard(w http.ResponseWriter, r *http.R
 			err = architecture.Supersede(p.Entry.Path, prior.ADRPath, adrPath)
 		}
 	default:
-		// Same selection, not first run: idempotent re-author of ADR-0001, no new ADR (NFR-2).
+		// Same selection, not first run: idempotent re-author of the active selection ADR, no new ADR (NFR-2).
 		adrPath, err = architecture.WriteADR0001(p.Entry.Path, archItem.Title, stackItem.Title, qaTrail, rejected)
 	}
 	if err != nil {
