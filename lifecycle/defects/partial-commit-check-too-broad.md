@@ -1,7 +1,7 @@
 ---
 title: 'Partial-commit check holds every rate-limited run that commits per milestone, or that anyone else committed during'
 type: defect
-status: draft
+status: approved
 lineage: partial-commit-check-too-broad
 created: "2026-12-18T07:37:39+10:00"
 priority: high
