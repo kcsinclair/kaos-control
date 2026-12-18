@@ -364,6 +364,10 @@ func (s *Server) buildRouter() chi.Router {
 				r.Get("/status-check", s.handleStatusCheck)
 				r.Post("/status-check/advance", s.handleStatusCheckAdvance)
 
+				// Project linter & safe auto-fix
+				r.Get("/lint", s.handleLintProject)
+				r.Post("/lint/fix", s.handleLintFixProject)
+
 				// Releases
 				r.Route("/releases", func(r chi.Router) {
 					r.Get("/", s.handleListReleases)

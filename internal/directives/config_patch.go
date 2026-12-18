@@ -44,6 +44,17 @@ var constantLifecyclePaths = map[string][]string{
 	"qa":                   {"lifecycle/defects", "lifecycle/architecture/decisions"},
 }
 
+// ExpectedAgentWritePaths returns the canonical allowed_write_paths for each of
+// the six standard agents derived from the promoted stack model m.
+func ExpectedAgentWritePaths(m DirectiveModel) map[string][]string {
+	out := make(map[string][]string, len(standardAgentRoles))
+	for name, role := range standardAgentRoles {
+		rp := m.Stack.Roles[role]
+		out[name] = dedupStrings(append(append([]string{}, rp.WritePaths...), constantLifecyclePaths[name]...))
+	}
+	return out
+}
+
 // PatchAgentConfigResult reports what PatchAgentConfig changed.
 type PatchAgentConfigResult struct {
 	Changed bool
@@ -116,7 +127,8 @@ func PatchAgentConfig(projectRoot string, m DirectiveModel) (PatchAgentConfigRes
 			disabled = append(disabled, nameNode.Value)
 		}
 
-		writePaths := dedupStrings(append(append([]string{}, rp.WritePaths...), constantLifecyclePaths[nameNode.Value]...))
+		expectedWritePaths := ExpectedAgentWritePaths(m)
+		writePaths := expectedWritePaths[nameNode.Value]
 		setStringSequence(agentNode, "allowed_write_paths", writePaths)
 
 		cmds := ""

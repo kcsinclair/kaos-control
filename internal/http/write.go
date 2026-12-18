@@ -426,7 +426,7 @@ func (s *Server) handleRenameArtifact(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
-		rewritten := rewriteLinks(raw, oldRelPath, newRelPath, oldSlug, req.NewSlug)
+		rewritten := artifact.RewriteLinks(raw, oldRelPath, newRelPath, oldSlug, req.NewSlug)
 		if !bytes.Equal(raw, rewritten) {
 			if err := os.WriteFile(srcAbs, rewritten, 0o644); err == nil {
 				changed = append(changed, srcRelPath)
@@ -867,29 +867,4 @@ func resolveParentFrontmatter(p *project.Project, parentPath string) (artifact.F
 		return artifact.Frontmatter{}, false
 	}
 	return a.FM, true
-}
-
-// rewriteLinks replaces references to oldRelPath/oldSlug with newRelPath/newSlug
-// throughout the raw file content (frontmatter + body).
-func rewriteLinks(raw []byte, oldRelPath, newRelPath, oldSlug, newSlug string) []byte {
-	s := string(raw)
-
-	// Replace exact full relative paths (with and without .md extension).
-	oldNoExt := strings.TrimSuffix(oldRelPath, ".md")
-	newNoExt := strings.TrimSuffix(newRelPath, ".md")
-	s = strings.ReplaceAll(s, oldRelPath, newRelPath)
-	s = strings.ReplaceAll(s, oldNoExt, newNoExt)
-
-	// Replace wiki-link style slug references: [[old-slug ...]] → [[new-slug ...]]
-	oldBase := filepath.Base(oldNoExt)
-	newBase := filepath.Base(newNoExt)
-	if oldBase != newBase {
-		s = strings.ReplaceAll(s, "[["+oldBase, "[["+newBase)
-		s = strings.ReplaceAll(s, oldBase+"|", newBase+"|")
-		s = strings.ReplaceAll(s, oldBase+"]]", newBase+"]]")
-	}
-
-	_ = oldSlug // slug is derivable from the path bases above
-	_ = newSlug
-	return []byte(s)
 }
