@@ -208,8 +208,9 @@ agents:
     #provider: openrouter
     #driver: openai-compatible
     #model: anthropic/claude-opus-5
-    model: google/gemini-3.8-flash
+    #model: google/gemini-3.8-flash
     driver: gemini-cli
+    model: gemini-4-carbon
     max_tool_iterations: 500
     #driver: claude-mediated
     #model: opus
@@ -293,6 +294,7 @@ agents:
     #model: anthropic/claude-opus-5
     #model: google/gemini-3.8-flash
     driver: gemini-cli
+    model: gemini-4-carbon
     max_tool_iterations: 500
     #driver: claude-code-cli
     #model: opus
