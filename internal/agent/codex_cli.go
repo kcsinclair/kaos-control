@@ -58,13 +58,9 @@ func (d *CodexCLIDriver) Start(ctx context.Context, run Run) (Process, error) {
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Dir = run.ProjectRoot
 
-	stdout, err := cmd.StdoutPipe()
+	stdout, stderr, closeChildEnds, closeAllPipes, err := attachPipes(cmd)
 	if err != nil {
-		return nil, fmt.Errorf("stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, fmt.Errorf("stderr pipe: %w", err)
+		return nil, err
 	}
 
 	rb := newRingBuf(4 * 1024)
@@ -86,11 +82,13 @@ func (d *CodexCLIDriver) Start(ctx context.Context, run Run) (Process, error) {
 	}
 
 	if err := cmd.Start(); err != nil {
+		closeAllPipes()
 		if logFile != nil {
 			_ = logFile.Close()
 		}
 		return nil, fmt.Errorf("starting codex: %w", err)
 	}
+	closeChildEnds()
 
 	waitErr := make(chan error, 1)
 	p := &cliProcess{cmd: cmd, progress: progressCh, stderr: rb, logFile: logFile, waitErr: waitErr}
@@ -152,7 +150,7 @@ func (d *CodexCLIDriver) Start(ctx context.Context, run Run) (Process, error) {
 		}
 	}()
 
-	go reapAfterDrain(cmd, &wg, run.RunID, waitErr)
+	go reapAfterDrain(cmd, &wg, run.RunID, waitErr, stdout, stderr)
 
 	go func() {
 		wg.Wait()

@@ -3,9 +3,15 @@
 package agent
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"log/slog"
+	"os/exec"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 // TestBuildArgs_DualFlagOrder verifies that --permission-mode bypassPermissions
@@ -283,5 +289,43 @@ func TestBuildArgs_ModelFlag(t *testing.T) {
 	}
 	if mIdx+1 >= len(argsWithModel) || argsWithModel[mIdx+1] != "claude-opus-4-6" {
 		t.Errorf("expected --model claude-opus-4-6, got %v", argsWithModel[mIdx:])
+	}
+}
+
+// TestReapAfterDrain_LongRunningProcessNoSpuriousWarning verifies that a
+// healthy process running longer than readerDrainGrace does NOT trigger the
+// "stdout readers did not drain within grace" warning while it is still
+// executing, and still delivers its final result line without truncation.
+func TestReapAfterDrain_LongRunningProcessNoSpuriousWarning(t *testing.T) {
+	oldGrace := readerDrainGrace
+	readerDrainGrace = 80 * time.Millisecond
+	t.Cleanup(func() { readerDrainGrace = oldGrace })
+
+	var logBuf bytes.Buffer
+	oldLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+	cmd := exec.CommandContext(context.Background(), "sh", "-c",
+		`sleep 0.25; printf '{"type":"result","subtype":"success","is_error":false}\n'`)
+	proc, err := startCommandProcess(context.Background(), cmd, Run{RunID: "long-running-test"}, nil, "sh")
+	if err != nil {
+		t.Fatalf("startCommandProcess: %v", err)
+	}
+
+	var sawResult bool
+	for ev := range proc.Progress() {
+		if typ, _ := ev.Event["type"].(string); typ == "result" {
+			sawResult = true
+		}
+	}
+	if err := proc.Wait(); err != nil {
+		t.Fatalf("proc.Wait() = %v, want nil", err)
+	}
+	if !sawResult {
+		t.Error("expected terminal result event after process exited, got none")
+	}
+	if strings.Contains(logBuf.String(), "did not drain within grace") {
+		t.Errorf("unexpected drain-grace warning for healthy long-running process:\n%s", logBuf.String())
 	}
 }

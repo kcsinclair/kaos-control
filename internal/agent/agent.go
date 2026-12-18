@@ -250,24 +250,56 @@ func writeRunLogHeader(w io.Writer, run Run, args any) {
 }
 
 // startCommandProcess is the shared subprocess launcher used by CLI drivers.
-// readerDrainGrace bounds how long the process-reaper waits for the stdout/
-// stderr readers to hit EOF before calling cmd.Wait() (which force-closes the
-// pipe FDs). Normal runs drain in well under this; the grace only bites the
-// abnormal case of a detached grandchild holding a write end open.
+// readerDrainGrace bounds how long the process-reaper waits AFTER the child
+// process exits for the stdout/stderr readers to hit EOF before closing the
+// pipe read ends. Normal runs drain in well under a millisecond; the grace
+// only bites the abnormal case of a detached grandchild holding a write end
+// open after the parent has exited.
 var readerDrainGrace = 5 * time.Second // var so tests can shorten it
+
+// attachPipes wires cmd.Stdout and cmd.Stderr to caller-owned os.Pipe pairs
+// instead of cmd.StdoutPipe/StderrPipe. Unlike StdoutPipe/StderrPipe,
+// cmd.Wait() does not close caller-owned read ends when the child exits, so
+// reapAfterDrain can wait for cmd.Wait() first and then let the stdout/stderr
+// readers finish draining all buffered output before closing the pipes.
+//
+// Callers must call closeChildEnds immediately after a successful cmd.Start()
+// (so the parent does not hold the write ends open and prevent EOF), or
+// closeAll if cmd.Start() fails.
+func attachPipes(cmd *exec.Cmd) (stdoutR, stderrR *os.File, closeChildEnds, closeAll func(), err error) {
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("stdout pipe: %w", err)
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return nil, nil, nil, nil, fmt.Errorf("stderr pipe: %w", err)
+	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	closeChildEnds = func() {
+		_ = stdoutW.Close()
+		_ = stderrW.Close()
+	}
+	closeAll = func() {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
+	}
+	return stdoutR, stderrR, closeChildEnds, closeAll, nil
+}
 
 // It takes an already-configured exec.Cmd (with Dir and Env set by the caller)
 // plus the arg list (only used for the log-file header) and returns a process
 // with stdout/stderr piped, progress events streaming, and the log file open
 // (FR3).
 func startCommandProcess(_ context.Context, cmd *exec.Cmd, run Run, args []string, commandName string) (Process, error) {
-	stdout, err := cmd.StdoutPipe()
+	stdout, stderr, closeChildEnds, closeAllPipes, err := attachPipes(cmd)
 	if err != nil {
-		return nil, fmt.Errorf("stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, fmt.Errorf("stderr pipe: %w", err)
+		return nil, err
 	}
 
 	rb := newRingBuf(4 * 1024)
@@ -290,11 +322,13 @@ func startCommandProcess(_ context.Context, cmd *exec.Cmd, run Run, args []strin
 	}
 
 	if err := cmd.Start(); err != nil {
+		closeAllPipes()
 		if logFile != nil {
 			_ = logFile.Close()
 		}
 		return nil, fmt.Errorf("starting %s: %w", commandName, err)
 	}
+	closeChildEnds()
 
 	waitErr := make(chan error, 1)
 	p := &cliProcess{cmd: cmd, progress: progressCh, stderr: rb, logFile: logFile, waitErr: waitErr}
@@ -351,20 +385,10 @@ func startCommandProcess(_ context.Context, cmd *exec.Cmd, run Run, args []strin
 		}
 	}()
 
-	// Watcher goroutine: reap the process, then stash the result so proc.Wait()
-	// can return it without double-calling cmd.Wait.
-	//
-	// cmd.Wait() closes the StdoutPipe FDs; the Go docs warn it is "incorrect to
-	// call Wait before all reads from the pipe have completed." Calling it
-	// concurrently with the stdout scanner truncates a fast-exiting process's
-	// final lines — including the terminal `{"type":"result",...}` event — which
-	// trips the truncated-stream check on healthy runs. So wait for the readers
-	// to drain first: in the normal case the process's own exit closes the pipe
-	// write end, so the readers reach EOF on their own and we reap with nothing
-	// lost. Bound the wait with a grace so a detached grandchild still holding a
-	// write end can't hang us — after the grace we reap anyway, and cmd.Wait()
-	// force-closes the FDs to unblock the readers (the prior behaviour).
-	go reapAfterDrain(cmd, &wg, run.RunID, waitErr)
+	// Watcher goroutine: wait for the process to exit, then let the stdout/
+	// stderr readers finish draining buffered bytes before closing the pipe
+	// read ends and delivering cmd.Wait()'s result on waitErr.
+	go reapAfterDrain(cmd, &wg, run.RunID, waitErr, stdout, stderr)
 
 	// Cleanup goroutine: wait for the readers to drain, write the run-log
 	// footer, then close the progress channel so the supervisor exits.
@@ -380,22 +404,39 @@ func startCommandProcess(_ context.Context, cmd *exec.Cmd, run Run, args []strin
 	return p, nil
 }
 
-// reapAfterDrain waits for the stdout/stderr reader goroutines tracked by wg
-// to reach EOF (bounded by readerDrainGrace), then reaps the process and
-// delivers cmd.Wait()'s result on waitErr. cmd.Wait() closes the parent ends
-// of StdoutPipe/StderrPipe, so calling it before the readers drain drops the
-// final lines (including the terminal result event) and trips the
-// truncated-stream check on healthy runs. Shared by every CLI driver.
-func reapAfterDrain(cmd *exec.Cmd, wg *sync.WaitGroup, runID string, waitErr chan<- error) {
+// reapAfterDrain waits for cmd to exit, then lets the stdout/stderr reader
+// goroutines tracked by wg drain any remaining buffered output (bounded by
+// readerDrainGrace) before closing pipes and delivering cmd.Wait()'s result on
+// waitErr.
+//
+// Because callers use attachPipes (caller-owned os.Pipe), cmd.Wait() waits for
+// the child process to exit without prematurely closing the pipe read ends.
+// The readerDrainGrace timer therefore starts only AFTER the child exits —
+// never while a healthy long-running agent is still executing — and only trips
+// if a detached grandchild keeps the inherited write ends open after the
+// parent has exited. Shared by every CLI driver.
+func reapAfterDrain(cmd *exec.Cmd, wg *sync.WaitGroup, runID string, waitErr chan<- error, pipes ...io.Closer) {
+	err := cmd.Wait()
+
 	readersDone := make(chan struct{})
 	go func() { wg.Wait(); close(readersDone) }()
 	select {
 	case <-readersDone:
 	case <-time.After(readerDrainGrace):
-		slog.Warn("agent: stdout readers did not drain within grace; reaping anyway (possible detached grandchild holding the pipe)",
+		slog.Warn("agent: stdout readers did not drain within grace after process exit; closing pipes anyway (possible detached grandchild holding the pipe)",
 			"run_id", runID, "grace", readerDrainGrace)
+		for _, p := range pipes {
+			if p != nil {
+				_ = p.Close()
+			}
+		}
+		<-readersDone
 	}
-	err := cmd.Wait()
+	for _, p := range pipes {
+		if p != nil {
+			_ = p.Close()
+		}
+	}
 	waitErr <- err
 	close(waitErr)
 }

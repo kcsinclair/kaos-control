@@ -65,13 +65,9 @@ func (d *GeminiCliDriver) Start(ctx context.Context, run Run) (Process, error) {
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Dir = run.ProjectRoot
 
-	stdout, err := cmd.StdoutPipe()
+	stdout, stderr, closeChildEnds, closeAllPipes, err := attachPipes(cmd)
 	if err != nil {
-		return nil, fmt.Errorf("stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, fmt.Errorf("stderr pipe: %w", err)
+		return nil, err
 	}
 
 	rb := newRingBuf(4 * 1024)
@@ -94,11 +90,13 @@ func (d *GeminiCliDriver) Start(ctx context.Context, run Run) (Process, error) {
 	}
 
 	if err := cmd.Start(); err != nil {
+		closeAllPipes()
 		if logFile != nil {
 			_ = logFile.Close()
 		}
 		return nil, fmt.Errorf("starting agy: %w", err)
 	}
+	closeChildEnds()
 
 	// runStart is captured here (after cmd.Start succeeds) for TTFT measurement.
 	runStart := time.Now()
@@ -180,15 +178,11 @@ func (d *GeminiCliDriver) Start(ctx context.Context, run Run) (Process, error) {
 		}
 	}()
 
-	// Process-exit watcher: the agy CLI (Antigravity) detaches a grandchild
-	// that inherits stdout/stderr and can keep the pipes open after agy exits,
-	// so the readers might never see EOF. reapAfterDrain lets them drain first
-	// (otherwise cmd.Wait() closing the pipes drops the final result line and
-	// the run is marked truncated_stream), and after readerDrainGrace reaps
-	// anyway, which closes the pipes and unblocks the readers. The result is
-	// stashed in waitErr so cliProcess.Wait() can return it without
-	// double-calling cmd.Wait.
-	go reapAfterDrain(cmd, &wg, run.RunID, waitErr)
+	// Process-exit watcher: wait for agy to exit, then let readers drain
+	// buffered output (bounded by readerDrainGrace in case a detached
+	// grandchild still holds inherited stdout/stderr FDs) before closing the
+	// pipe read ends and stashing cmd.Wait()'s result on waitErr.
+	go reapAfterDrain(cmd, &wg, run.RunID, waitErr, stdout, stderr)
 
 	// Wait and clean up goroutine.
 	go func() {
