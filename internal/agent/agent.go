@@ -453,24 +453,26 @@ func reapAfterDrain(cmd *exec.Cmd, wg *sync.WaitGroup, runID string, waitErr cha
 		close(exited)
 	}
 
-	readersDone := make(chan struct{})
-	go func() { wg.Wait(); close(readersDone) }()
-	select {
-	case <-readersDone:
-	case <-time.After(readerDrainGrace):
-		slog.Warn("agent: stdout readers did not drain within grace after process exit; closing pipes anyway (possible detached grandchild holding the pipe)",
-			"run_id", runID, "grace", readerDrainGrace)
+	closePipes := func() {
 		for _, p := range pipes {
 			if p != nil {
 				_ = p.Close()
 			}
 		}
-		<-readersDone
 	}
-	for _, p := range pipes {
-		if p != nil {
-			_ = p.Close()
-		}
+
+	readersDone := make(chan struct{})
+	go func() { wg.Wait(); close(readersDone) }()
+	timer := time.NewTimer(readerDrainGrace)
+	defer timer.Stop()
+	select {
+	case <-readersDone:
+		closePipes()
+	case <-timer.C:
+		slog.Warn("agent: pipe readers did not drain within grace after process exit; force-closing pipes",
+			"run_id", runID, "grace", readerDrainGrace)
+		closePipes()
+		<-readersDone
 	}
 	waitErr <- err
 	close(waitErr)

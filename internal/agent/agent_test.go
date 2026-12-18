@@ -3,13 +3,16 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -292,40 +295,226 @@ func TestBuildArgs_ModelFlag(t *testing.T) {
 	}
 }
 
+type capturedLog struct {
+	Time    time.Time
+	Level   slog.Level
+	Message string
+}
+
+// logCaptureHandler is a concurrency-safe slog.Handler that records every log
+// entry emitted during a test so assertions can inspect level, message, and
+// timestamp without racing against background goroutines.
+type logCaptureHandler struct {
+	mu      sync.Mutex
+	records []capturedLog
+}
+
+func (h *logCaptureHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
+
+func (h *logCaptureHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	h.records = append(h.records, capturedLog{
+		Time:    r.Time,
+		Level:   r.Level,
+		Message: r.Message,
+	})
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *logCaptureHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+func (h *logCaptureHandler) WithGroup(_ string) slog.Handler      { return h }
+
+func (h *logCaptureHandler) warnings() []capturedLog {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []capturedLog
+	for _, r := range h.records {
+		if r.Level >= slog.LevelWarn {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // TestReapAfterDrain_LongRunningProcessNoSpuriousWarning verifies that a
-// healthy process running longer than readerDrainGrace does NOT trigger the
-// "stdout readers did not drain within grace" warning while it is still
-// executing, and still delivers its final result line without truncation.
+// healthy process running longer than readerDrainGrace produces NO WARN logs
+// across every CLI driver using reapAfterDrain, and still delivers its final
+// output without truncation.
 func TestReapAfterDrain_LongRunningProcessNoSpuriousWarning(t *testing.T) {
 	oldGrace := readerDrainGrace
 	readerDrainGrace = 80 * time.Millisecond
 	t.Cleanup(func() { readerDrainGrace = oldGrace })
 
-	var logBuf bytes.Buffer
+	t.Run("startCommandProcess", func(t *testing.T) {
+		capture := &logCaptureHandler{}
+		oldLogger := slog.Default()
+		slog.SetDefault(slog.New(capture))
+		t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+		cmd := exec.CommandContext(context.Background(), "sh", "-c",
+			`sleep 0.25; printf '{"type":"result","subtype":"success","is_error":false}\n'`)
+		proc, err := startCommandProcess(context.Background(), cmd, Run{RunID: "long-running-test"}, nil, "sh")
+		if err != nil {
+			t.Fatalf("startCommandProcess: %v", err)
+		}
+
+		var sawResult bool
+		for ev := range proc.Progress() {
+			if typ, _ := ev.Event["type"].(string); typ == "result" {
+				sawResult = true
+			}
+		}
+		if err := proc.Wait(); err != nil {
+			t.Fatalf("proc.Wait() = %v, want nil", err)
+		}
+		if !sawResult {
+			t.Error("expected terminal result event after process exited, got none")
+		}
+		if warns := capture.warnings(); len(warns) > 0 {
+			t.Errorf("expected no WARN logs for healthy long-running process, got %+v", warns)
+		}
+	})
+
+	t.Run("gemini-cli", func(t *testing.T) {
+		capture := &logCaptureHandler{}
+		oldLogger := slog.Default()
+		slog.SetDefault(slog.New(capture))
+		t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+		tmpDir := t.TempDir()
+		shimPath := filepath.Join(tmpDir, "fake-agy")
+		shim := "#!/bin/sh\nsleep 0.25\nprintf '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\"}}\\n'\n"
+		if err := os.WriteFile(shimPath, []byte(shim), 0o755); err != nil {
+			t.Fatalf("writing shim: %v", err)
+		}
+
+		drv := &GeminiCliDriver{BinaryPath: shimPath}
+		proc, err := drv.Start(context.Background(), Run{
+			RunID:       "long-running-gemini-cli",
+			ProjectRoot: tmpDir,
+			PromptText:  "test",
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		var sawResult bool
+		for ev := range proc.Progress() {
+			if typ, _ := ev.Event["event"].(string); typ == "result" {
+				sawResult = true
+			}
+		}
+		if err := proc.Wait(); err != nil {
+			t.Fatalf("proc.Wait() = %v, want nil", err)
+		}
+		if !sawResult {
+			t.Error("expected terminal result event from gemini-cli shim, got none")
+		}
+		if warns := capture.warnings(); len(warns) > 0 {
+			t.Errorf("expected no WARN logs for healthy long-running gemini-cli run, got %+v", warns)
+		}
+	})
+
+	t.Run("codex-cli", func(t *testing.T) {
+		capture := &logCaptureHandler{}
+		oldLogger := slog.Default()
+		slog.SetDefault(slog.New(capture))
+		t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+		tmpDir := t.TempDir()
+		shimPath := filepath.Join(tmpDir, "fake-codex")
+		shim := "#!/bin/sh\nsleep 0.25\nprintf '{\"type\":\"turn.completed\"}\\n'\n"
+		if err := os.WriteFile(shimPath, []byte(shim), 0o755); err != nil {
+			t.Fatalf("writing shim: %v", err)
+		}
+
+		drv := &CodexCLIDriver{BinaryPath: shimPath}
+		proc, err := drv.Start(context.Background(), Run{
+			RunID:       "long-running-codex-cli",
+			ProjectRoot: tmpDir,
+			PromptText:  "test",
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		var sawCompleted bool
+		for ev := range proc.Progress() {
+			if typ, _ := ev.Event["type"].(string); typ == "turn.completed" {
+				sawCompleted = true
+			}
+		}
+		if err := proc.Wait(); err != nil {
+			t.Fatalf("proc.Wait() = %v, want nil", err)
+		}
+		if !sawCompleted {
+			t.Error("expected turn.completed event from codex-cli shim, got none")
+		}
+		if warns := capture.warnings(); len(warns) > 0 {
+			t.Errorf("expected no WARN logs for healthy long-running codex-cli run, got %+v", warns)
+		}
+	})
+}
+
+// TestReapAfterDrain_WarnsOnlyAfterExitWhenPipesHeldOpen verifies the abnormal
+// path: when a child runs longer than readerDrainGrace and exits while a
+// descendant still holds stdout/stderr open, the drain-grace WARN fires only
+// AFTER the child exits + readerDrainGrace, force-closes the pipes to unblock
+// Progress()/Wait(), and does not assert an unestablished cause in its message.
+func TestReapAfterDrain_WarnsOnlyAfterExitWhenPipesHeldOpen(t *testing.T) {
+	oldGrace := readerDrainGrace
+	readerDrainGrace = 80 * time.Millisecond
+	t.Cleanup(func() { readerDrainGrace = oldGrace })
+
+	capture := &logCaptureHandler{}
 	oldLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	slog.SetDefault(slog.New(capture))
 	t.Cleanup(func() { slog.SetDefault(oldLogger) })
 
+	const parentRunDuration = 200 * time.Millisecond
+	launchTime := time.Now()
 	cmd := exec.CommandContext(context.Background(), "sh", "-c",
-		`sleep 0.25; printf '{"type":"result","subtype":"success","is_error":false}\n'`)
-	proc, err := startCommandProcess(context.Background(), cmd, Run{RunID: "long-running-test"}, nil, "sh")
+		`sleep 10 & echo $!; sleep 0.2`)
+	proc, err := startCommandProcess(context.Background(), cmd, Run{RunID: "held-pipe-test"}, nil, "sh")
 	if err != nil {
 		t.Fatalf("startCommandProcess: %v", err)
 	}
 
-	var sawResult bool
+	var childPID int
 	for ev := range proc.Progress() {
-		if typ, _ := ev.Event["type"].(string); typ == "result" {
-			sawResult = true
+		if pid, err := strconv.Atoi(strings.TrimSpace(ev.Raw)); err == nil && pid > 0 {
+			childPID = pid
+			t.Cleanup(func() {
+				if p, err := os.FindProcess(childPID); err == nil {
+					_ = p.Kill()
+				}
+			})
 		}
 	}
 	if err := proc.Wait(); err != nil {
 		t.Fatalf("proc.Wait() = %v, want nil", err)
 	}
-	if !sawResult {
-		t.Error("expected terminal result event after process exited, got none")
+	if childPID == 0 {
+		t.Fatal("failed to capture background descendant PID from stdout")
 	}
-	if strings.Contains(logBuf.String(), "did not drain within grace") {
-		t.Errorf("unexpected drain-grace warning for healthy long-running process:\n%s", logBuf.String())
+
+	warns := capture.warnings()
+	if len(warns) != 1 {
+		t.Fatalf("expected exactly 1 WARN log after pipes failed to drain post-exit, got %d: %+v", len(warns), warns)
+	}
+	w := warns[0]
+	if !strings.Contains(w.Message, "did not drain within grace after process exit") {
+		t.Errorf("unexpected WARN message %q; want mention of post-exit drain grace", w.Message)
+	}
+	if strings.Contains(strings.ToLower(w.Message), "grandchild") {
+		t.Errorf("WARN message %q should not assert an unestablished cause", w.Message)
+	}
+	// The warning must fire only after the parent actually exited plus the grace
+	// window, proving the grace timer started at exit rather than at launch.
+	minExpected := parentRunDuration + readerDrainGrace/2
+	if elapsed := w.Time.Sub(launchTime); elapsed < minExpected {
+		t.Errorf("WARN fired too early (%v after launch, want >= %v) — grace timer must start at process exit",
+			elapsed, minExpected)
 	}
 }
