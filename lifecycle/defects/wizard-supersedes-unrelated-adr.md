@@ -1,7 +1,7 @@
 ---
 title: Architecture Wizard supersedes an unrelated pre-existing ADR on retrofit
 type: defect
-status: approved
+status: in-development
 lineage: wizard-supersedes-unrelated-adr
 created: "2026-08-21T11:20:00+10:00"
 priority: high
