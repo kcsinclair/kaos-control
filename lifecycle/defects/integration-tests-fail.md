@@ -1,7 +1,7 @@
 ---
 title: Integration tests failed in internal/agent
 type: defect
-status: approved
+status: in-development
 lineage: adr-mediated-agent-driver-permission-model
 parent: lifecycle/tests/agent-permission-precheck-6-test.md
 labels: [defect]
