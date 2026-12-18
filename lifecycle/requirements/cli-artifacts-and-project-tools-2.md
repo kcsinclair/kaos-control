@@ -14,7 +14,7 @@ labels:
     - cli
 release: KC-Release6
 assignees:
-    - role: product-owner
+    - role: analyst
       who: agent
 ---
 
