@@ -1616,14 +1616,15 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 	}
 	m.clearDeniedCalls(run.RunID)
 
-	// Update run record.
+	// Update run record. Extract the real exit code and terminating signal (if
+	// any) from *exec.ExitError instead of collapsing every error to -1.
 	row.Status = status
 	row.FinishedAt = &finishedAt
-	row.ExitCode = &exitCode
+	var signalName string
 	if waitErr != nil {
-		code := -1
-		row.ExitCode = &code
+		exitCode, signalName = extractExitInfo(waitErr)
 	}
+	row.ExitCode = &exitCode
 	row.StderrTail = proc.StderrTail()
 	row.ArtifactsProduced = produced
 
@@ -1654,6 +1655,9 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 		if waitErr != nil {
 			row.ErrorDetails["wait_error"] = maskSecretsInText(waitErr.Error())
 		}
+		if signalName != "" {
+			row.ErrorDetails["signal"] = signalName
+		}
 		if resultEventText != "" {
 			row.ErrorDetails["result_error"] = maskSecretsInText(resultEventText)
 		}
@@ -1668,16 +1672,104 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 		}
 	}
 
+	// Timeout classification: CLI drivers terminated via exec.CommandContext
+	// report waitErr="signal: killed" rather than context.DeadlineExceeded, so
+	// ClassifyRunError alone misses them. Classify killed-timeout explicitly.
+	if failureReason == "" && status == "killed-timeout" {
+		failureReason = FailureReasonTimeout
+		remediation = runTimeoutRemediation
+		if row.ErrorDetails == nil {
+			row.ErrorDetails = make(map[string]any)
+		}
+		if waitErr != nil {
+			row.ErrorDetails["message"] = maskSecretsInText(waitErr.Error())
+		} else {
+			row.ErrorDetails["message"] = "run exceeded configured timeout"
+		}
+		if signalName != "" {
+			row.ErrorDetails["signal"] = signalName
+		}
+	}
+
 	// Structured error taxonomy (local-model-operability FR-3/NFR-2): when
 	// nothing above already classified the failure (auth_error,
-	// truncated_stream, post_result_hang), try to classify it from the driver
-	// error and captured stderr. Skip a plain user Kill — that's an intentional
-	// action, not a failure to explain.
-	if failureReason == "" && (status == "failed" || status == "killed-timeout") {
+	// truncated_stream, post_result_hang, timeout), try to classify it from
+	// the driver error, captured stderr, and any terminal result error text
+	// (killed processes often leave stderr_tail empty). Skip a plain user
+	// Kill — that's an intentional action, not a failure to explain.
+	if failureReason == "" && status == "failed" {
+		classifyText := row.StderrTail
+		if resultEventText != "" {
+			if classifyText != "" {
+				classifyText += "\n" + resultEventText
+			} else {
+				classifyText = resultEventText
+			}
+		}
 		var classified string
-		classified, remediation, row.ErrorDetails = ClassifyRunError(waitErr, row.StderrTail, nil)
+		var details map[string]any
+		classified, remediation, details = ClassifyRunError(waitErr, classifyText, nil)
 		if classified != "" {
 			failureReason = classified
+			if row.ErrorDetails == nil {
+				row.ErrorDetails = details
+			} else {
+				for k, v := range details {
+					row.ErrorDetails[k] = v
+				}
+			}
+			if signalName != "" {
+				row.ErrorDetails["signal"] = signalName
+			}
+			if resultEventText != "" {
+				row.ErrorDetails["result_error"] = maskSecretsInText(resultEventText)
+			}
+		} else if signalName != "" || exitCode == -1 {
+			// Process was killed by a signal or failed with exit_code -1 and
+			// left no classified stderr: record process_killed so the run row
+			// explains the failure rather than leaving stderr_tail and
+			// failure_reason both empty.
+			failureReason = FailureReasonProcessKilled
+			remediation = processKilledRemediation
+			if row.ErrorDetails == nil {
+				row.ErrorDetails = make(map[string]any)
+			}
+			row.ErrorDetails["exit_code"] = exitCode
+			if signalName != "" {
+				row.ErrorDetails["signal"] = signalName
+			}
+			if resultEventText != "" {
+				row.ErrorDetails["result_error"] = maskSecretsInText(resultEventText)
+			}
+			switch {
+			case signalName != "":
+				msg := fmt.Sprintf("agent process terminated by signal %s (exit code %d)", signalName, exitCode)
+				if resultEventText != "" {
+					msg += ": " + maskSecretsInText(resultEventText)
+				}
+				row.ErrorDetails["message"] = msg
+			case waitErr != nil:
+				row.ErrorDetails["message"] = maskSecretsInText(waitErr.Error())
+			default:
+				row.ErrorDetails["message"] = "agent process exited abnormally (exit code -1)"
+			}
+		} else if resultEventSeen && !resultEventSuccess {
+			// Process exited with a non-zero exit code after emitting an
+			// is_error:true terminal result whose text didn't match a specific
+			// provider/taxonomy pattern.
+			failureReason = FailureReasonAgentError
+			remediation = agentErrorRemediation
+			if row.ErrorDetails == nil {
+				row.ErrorDetails = make(map[string]any)
+			}
+			row.ErrorDetails["exit_code"] = exitCode
+			if resultEventText != "" {
+				masked := maskSecretsInText(resultEventText)
+				row.ErrorDetails["result_error"] = masked
+				row.ErrorDetails["message"] = masked
+			} else if waitErr != nil {
+				row.ErrorDetails["message"] = maskSecretsInText(waitErr.Error())
+			}
 		}
 	} else if failureReason == FailureReasonAuthError {
 		remediation = authErrorFailureRemediation
@@ -2599,6 +2691,26 @@ func resultEventIsError(payload map[string]any) bool {
 	// Claude shape: {"type":"result","is_error":bool,...}.
 	isErr, _ := ev["is_error"].(bool)
 	return isErr
+}
+
+// extractExitInfo inspects waitErr and returns the subprocess's exit code and
+// terminating signal name (empty if the process exited normally rather than
+// via a signal). Non-ExitError errors return (-1, "").
+func extractExitInfo(waitErr error) (exitCode int, signalName string) {
+	if waitErr == nil {
+		return 0, ""
+	}
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		code := exitErr.ExitCode()
+		if exitErr.ProcessState != nil {
+			if ws, ok := exitErr.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				return code, ws.Signal().String()
+			}
+		}
+		return code, ""
+	}
+	return -1, ""
 }
 
 // resultEventErrorText extracts the terminal message carried by an error result

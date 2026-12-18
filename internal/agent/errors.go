@@ -29,6 +29,8 @@ const (
 	FailureReasonTimeout              = "timeout"
 	FailureReasonInsufficientCredits  = "insufficient_credits"
 	FailureReasonPostResultHang       = "post_result_hang"
+	FailureReasonProcessKilled        = "process_killed"
+	FailureReasonAgentError           = "agent_error"
 )
 
 // ErrMaxIterationsReached indicates the openai-compatible driver hit its
@@ -113,6 +115,16 @@ var (
 		"The agent emitted its terminal result event, but the CLI process did not exit within the post-result grace period and was terminated.",
 		"Inspect the run log around '# result_received=' and '# post_result_terminated=' to review what the agent reported before hanging.",
 		"If the CLI needs longer to flush or shut down helpers after finishing, increase 'post_result_grace_seconds' under 'agent:' in ~/.kaos-control/config.yaml.",
+	}
+	processKilledRemediation = []string{
+		"The agent subprocess was terminated by a signal (exit code -1) without exiting cleanly.",
+		"Check host memory/OOM logs and the run log (around '# result_received=' and '# finished=') to see why the process died.",
+		"Inspect `git status` before re-running in case the agent left partial changes.",
+	}
+	agentErrorRemediation = []string{
+		"The agent CLI reported an error in its terminal result event.",
+		"Inspect error_details.result_error and the run log for the exact failure message returned by the CLI.",
+		"Retry once the underlying API or environment issue is resolved.",
 	}
 )
 
@@ -213,7 +225,7 @@ func classifyReason(err error, stderr string) (string, []string) {
 		return FailureReasonTurnTokenCeiling, turnTokenCeilingRemediation
 	case containsAny(lower, "model not found", "no such model", "model_not_found", "does not exist"):
 		return FailureReasonModelNotFound, modelNotFoundRemediation
-	case containsAny(lower, "connection reset", "broken pipe", "unexpected eof", "econnreset", "stream closed"):
+	case containsAny(lower, "connection reset", "connection closed", "broken pipe", "unexpected eof", "econnreset", "stream closed"):
 		// Checked BEFORE the unreachable branch: its "eof" needle would
 		// otherwise swallow "unexpected eof" and report a reachable server as
 		// unreachable.
