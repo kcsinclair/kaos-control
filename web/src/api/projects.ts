@@ -3,6 +3,7 @@
 import { api } from './client'
 import type {
   ProjectSummary,
+  ProjectReloadResult,
   CreateProjectPayload,
   CreateProjectResult,
   UpdateProjectPayload,
@@ -37,4 +38,8 @@ export function initProject(name: string) {
 
 export function checkDirectory(payload: CheckDirectoryRequest) {
   return api.post<CheckDirectoryResult>('/projects/check-directory', payload)
+}
+
+export function reloadProject(name: string): Promise<ProjectReloadResult> {
+  return api.post<ProjectReloadResult>(`/p/${encodeURIComponent(name)}/reload`)
 }

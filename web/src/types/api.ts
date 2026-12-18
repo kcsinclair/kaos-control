@@ -18,7 +18,15 @@ export interface ProjectSummary {
   path: string
   owner: string
   initialised: boolean
+  status?: 'ready' | 'uninitialised' | 'degraded'
   directivesMigrationAvailable?: boolean
+}
+
+export interface ProjectReloadResult {
+  ok: boolean
+  project: string
+  agents: number
+  reindexed: boolean
 }
 
 /** One AGENTS.md/CLAUDE.md/GEMINI.md write attempt (mirrors internal/directives.FileWrite). */
@@ -53,6 +61,8 @@ export interface CreateProjectPayload {
   parent?: string
   /** New-mode target directory name (distinct from the project name). */
   dirName?: string
+  /** When true, require an existing initialised lifecycle/config.yaml without scaffolding. */
+  require_initialised?: boolean
 }
 
 export interface CreateProjectResult extends ProjectSummary {
@@ -766,10 +776,42 @@ export interface AgentUsageReport {
 export interface AgentUsageFilter {
   from?: string
   to?: string
+  since?: string
   agent?: string[]
   status?: string[]
   bucket?: 'hour' | 'day' | 'week'
   tz?: string
+}
+
+// Project lint / doctor — mirrors internal/lint (Severity, Finding, FixAction,
+// Report). See [[cli-artifacts-and-project-tools-3-be]] Milestone 3.
+
+export type LintSeverity = 'ERROR' | 'WARNING'
+
+export interface LintFinding {
+  rule: string
+  severity: LintSeverity
+  path: string
+  message: string
+  remediation?: string
+  fixable: boolean
+}
+
+export interface LintFixAction {
+  rule: string
+  path: string
+  action: string
+  applied: boolean
+  detail?: string
+}
+
+export interface LintReport {
+  project: string
+  findings: LintFinding[]
+  fixes_applied?: LintFixAction[]
+  error_count: number
+  warning_count: number
+  files_scanned: number
 }
 
 // Architecture Wizard — mirrors internal/architecture and internal/config
