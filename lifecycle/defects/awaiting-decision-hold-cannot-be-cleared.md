@@ -1,7 +1,7 @@
 ---
 title: 'An "awaiting operator decision" hold has no resume or dismiss action and is never cleared'
 type: defect
-status: approved
+status: in-development
 lineage: awaiting-decision-hold-cannot-be-cleared
 created: "2026-12-18T07:37:39+10:00"
 priority: medium
