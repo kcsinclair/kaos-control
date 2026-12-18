@@ -91,7 +91,8 @@ func (d *CodexCLIDriver) Start(ctx context.Context, run Run) (Process, error) {
 	closeChildEnds()
 
 	waitErr := make(chan error, 1)
-	p := &cliProcess{cmd: cmd, progress: progressCh, stderr: rb, logFile: logFile, waitErr: waitErr}
+	exited := make(chan struct{})
+	p := &cliProcess{cmd: cmd, progress: progressCh, stderr: rb, logFile: logFile, waitErr: waitErr, exited: exited}
 
 	select {
 	case progressCh <- ProgressEvent{
@@ -150,7 +151,7 @@ func (d *CodexCLIDriver) Start(ctx context.Context, run Run) (Process, error) {
 		}
 	}()
 
-	go reapAfterDrain(cmd, &wg, run.RunID, waitErr, stdout, stderr)
+	go reapAfterDrain(cmd, &wg, run.RunID, waitErr, exited, stdout, stderr)
 
 	go func() {
 		wg.Wait()

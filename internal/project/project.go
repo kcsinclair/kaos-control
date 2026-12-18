@@ -463,6 +463,11 @@ func (p *Project) Close() error {
 	if p.Scheduler != nil {
 		p.Scheduler.Stop()
 	}
+	// Cancel background agent-manager work (e.g. Claude Code version probe) so
+	// no helper subprocess outlives the project.
+	if p.Agents != nil {
+		p.Agents.Close()
+	}
 	// Stop the triage manager so in-flight runs complete before the DB closes.
 	if p.TriageMgr != nil {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

@@ -43,16 +43,38 @@ type processKiller interface {
 // defaultProcessKiller is the production processKiller: SIGTERM → 2 s → SIGKILL.
 type defaultProcessKiller struct{}
 
+// unwrapCLIProcess returns the underlying *cliProcess for proc, unwrapping
+// driver wrappers such as *mediatedProcess.
+func unwrapCLIProcess(proc Process) *cliProcess {
+	if cp, ok := proc.(*cliProcess); ok {
+		return cp
+	}
+	if mp, ok := proc.(*mediatedProcess); ok {
+		if cp, ok := mp.Process.(*cliProcess); ok {
+			return cp
+		}
+	}
+	return nil
+}
+
 func (defaultProcessKiller) Kill(proc Process) {
-	cp, ok := proc.(*cliProcess)
-	if !ok || cp.cmd.Process == nil {
+	cp := unwrapCLIProcess(proc)
+	if cp == nil || cp.cmd.Process == nil {
 		_ = proc.Kill()
 		return
 	}
 	// Best-effort SIGTERM; ignore error (process may have already exited).
 	_ = cp.cmd.Process.Signal(syscall.SIGTERM)
 	go func() {
-		time.Sleep(2 * time.Second)
+		if cp.exited != nil {
+			select {
+			case <-cp.exited:
+				return
+			case <-time.After(2 * time.Second):
+			}
+		} else {
+			time.Sleep(2 * time.Second)
+		}
 		_ = cp.cmd.Process.Kill() // SIGKILL if still alive
 	}()
 }
@@ -191,6 +213,11 @@ type cliProcess struct {
 	// Wait() can be safely called later by the supervisor without
 	// double-calling cmd.Wait.
 	waitErr <-chan error
+
+	// exited, when non-nil, is closed by reapAfterDrain as soon as cmd.Wait()
+	// returns, so defaultProcessKiller's SIGKILL escalation goroutine exits
+	// promptly once the process responds to SIGTERM.
+	exited <-chan struct{}
 }
 
 // ProgressEvent is one structured update from the agent. raw is the original
@@ -296,7 +323,7 @@ func attachPipes(cmd *exec.Cmd) (stdoutR, stderrR *os.File, closeChildEnds, clos
 // plus the arg list (only used for the log-file header) and returns a process
 // with stdout/stderr piped, progress events streaming, and the log file open
 // (FR3).
-func startCommandProcess(_ context.Context, cmd *exec.Cmd, run Run, args []string, commandName string) (Process, error) {
+func startCommandProcess(ctx context.Context, cmd *exec.Cmd, run Run, args []string, commandName string) (Process, error) {
 	stdout, stderr, closeChildEnds, closeAllPipes, err := attachPipes(cmd)
 	if err != nil {
 		return nil, err
@@ -331,7 +358,8 @@ func startCommandProcess(_ context.Context, cmd *exec.Cmd, run Run, args []strin
 	closeChildEnds()
 
 	waitErr := make(chan error, 1)
-	p := &cliProcess{cmd: cmd, progress: progressCh, stderr: rb, logFile: logFile, waitErr: waitErr}
+	exited := make(chan struct{})
+	p := &cliProcess{cmd: cmd, progress: progressCh, stderr: rb, logFile: logFile, waitErr: waitErr, exited: exited}
 
 	// runStart is captured here (after cmd.Start succeeds) for TTFT measurement.
 	runStart := time.Now()
@@ -363,7 +391,11 @@ func startCommandProcess(_ context.Context, cmd *exec.Cmd, run Run, args []strin
 					}
 				}
 			}
-			progressCh <- ev
+			select {
+			case progressCh <- ev:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 
@@ -388,7 +420,7 @@ func startCommandProcess(_ context.Context, cmd *exec.Cmd, run Run, args []strin
 	// Watcher goroutine: wait for the process to exit, then let the stdout/
 	// stderr readers finish draining buffered bytes before closing the pipe
 	// read ends and delivering cmd.Wait()'s result on waitErr.
-	go reapAfterDrain(cmd, &wg, run.RunID, waitErr, stdout, stderr)
+	go reapAfterDrain(cmd, &wg, run.RunID, waitErr, exited, stdout, stderr)
 
 	// Cleanup goroutine: wait for the readers to drain, write the run-log
 	// footer, then close the progress channel so the supervisor exits.
@@ -415,8 +447,11 @@ func startCommandProcess(_ context.Context, cmd *exec.Cmd, run Run, args []strin
 // never while a healthy long-running agent is still executing — and only trips
 // if a detached grandchild keeps the inherited write ends open after the
 // parent has exited. Shared by every CLI driver.
-func reapAfterDrain(cmd *exec.Cmd, wg *sync.WaitGroup, runID string, waitErr chan<- error, pipes ...io.Closer) {
+func reapAfterDrain(cmd *exec.Cmd, wg *sync.WaitGroup, runID string, waitErr chan<- error, exited chan<- struct{}, pipes ...io.Closer) {
 	err := cmd.Wait()
+	if exited != nil {
+		close(exited)
+	}
 
 	readersDone := make(chan struct{})
 	go func() { wg.Wait(); close(readersDone) }()
@@ -537,6 +572,16 @@ type Manager struct {
 	// for the first streamed token before aborting as a load timeout
 	// (local-model-operability Milestone 3). Default 60s.
 	modelLoadingTimeout time.Duration
+
+	// Lifecycle management for the background Claude Code hooks-API version
+	// probe (checkClaudeVersion). Cancelled and awaited by Close() so no
+	// helper subprocess outlives the Manager.
+	versionMu      sync.Mutex
+	versionCtx     context.Context
+	versionCancel  context.CancelFunc
+	versionStarted bool
+	versionClosed  bool
+	versionDone    chan struct{}
 }
 
 // New creates an agent Manager. maxConcurrent caps parallel runs across the project.
@@ -573,6 +618,9 @@ func New(
 	if modelLoadingTimeout <= 0 {
 		modelLoadingTimeout = 60 * time.Second
 	}
+	// #nosec G118 -- versionCancel is stored on Manager and called in Manager.Close
+	versionCtx, versionCancel := context.WithCancel(context.Background())
+
 	m := &Manager{
 		agents:              agents,
 		sem:                 make(chan struct{}, maxConcurrent),
@@ -593,6 +641,8 @@ func New(
 		requireBypassPerms:  requireBypass,
 		killer:              defaultProcessKiller{},
 		modelLoadingTimeout: modelLoadingTimeout,
+		versionCtx:          versionCtx,
+		versionCancel:       versionCancel,
 	}
 
 	// Build hook driver with a StoreSecret callback into this Manager.
@@ -622,10 +672,64 @@ func New(
 	}
 
 	// Non-blocking version check: warn if Claude Code is below the minimum
-	// version required for hooks API support (NFR5).
-	go checkClaudeVersion()
+	// version required for hooks API support (NFR5), only when a claude-mediated
+	// agent is configured.
+	m.maybeCheckClaudeVersion(agents)
 
 	return m
+}
+
+// Close cancels background Manager tasks (such as the Claude Code version
+// probe) and waits for them to exit so no helper subprocesses outlive the
+// Manager. Safe to call multiple times or on partially-constructed Managers.
+func (m *Manager) Close() {
+	m.versionMu.Lock()
+	m.versionClosed = true
+	cancel := m.versionCancel
+	done := m.versionDone
+	m.versionMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// hasMediatedAgent reports whether any configured agent uses the
+// claude-mediated driver, which is the only driver that depends on Claude
+// Code's PreToolUse hooks API.
+func hasMediatedAgent(agents []config.AgentConfig) bool {
+	for _, a := range agents {
+		if a.Driver == "claude-mediated" {
+			return true
+		}
+	}
+	return false
+}
+
+// maybeCheckClaudeVersion starts checkClaudeVersion at most once per Manager
+// when at least one configured agent uses claude-mediated.
+func (m *Manager) maybeCheckClaudeVersion(agents []config.AgentConfig) {
+	if !hasMediatedAgent(agents) {
+		return
+	}
+	m.versionMu.Lock()
+	if m.versionStarted || m.versionClosed || m.versionCtx == nil {
+		m.versionMu.Unlock()
+		return
+	}
+	m.versionStarted = true
+	done := make(chan struct{})
+	m.versionDone = done
+	ctx := m.versionCtx
+	m.versionMu.Unlock()
+
+	go func() {
+		defer close(done)
+		checkClaudeVersion(ctx)
+	}()
 }
 
 // LogPath returns the absolute path to the per-run log file, or "" when logging
@@ -664,6 +768,7 @@ func (m *Manager) SetAgents(agents []config.AgentConfig) {
 	m.agentsMu.Lock()
 	m.agents = agents
 	m.agentsMu.Unlock()
+	m.maybeCheckClaudeVersion(agents)
 }
 
 // StartRun initiates an agent run and returns the run_id.
@@ -1638,12 +1743,34 @@ func (m *Manager) killAndFail(
 	state precheckState,
 	observedMode string,
 ) {
+	// Drain proc.Progress() concurrently while waiting for the process to exit.
+	// The stdout reader goroutine sends every line on progressCh and is tracked
+	// by reapAfterDrain's wg.Wait(); if the killed process emitted more lines
+	// than progressCh's buffer before terminating, leaving progressCh unread
+	// would block the reader and deadlock proc.Wait(). Waiting on drainDone
+	// after proc.Wait() also ensures the cleanup goroutine has flushed and
+	// closed the run log file before we append the precheck_failure line below.
+	var drainDone chan struct{}
+	if ch := proc.Progress(); ch != nil {
+		drainDone = make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			for range ch {
+			}
+		}()
+	}
+
 	// Wait for the process to exit (kill was initiated by runPrecheck).
 	_ = proc.Wait()
+	if drainDone != nil {
+		<-drainDone
+	}
 
 	m.mu.Lock()
 	delete(m.active, run.RunID)
+	delete(m.deniedCalls, run.RunID)
 	m.mu.Unlock()
+	m.cleanupRunState(run.RunID)
 	<-m.sem
 
 	var reason string
@@ -1961,12 +2088,27 @@ func mergeDenylist(perAgent []string) []string {
 // API (PreToolUse) used by the claude-mediated driver (NFR5).
 const MinClaudeVersion = "1.9.0"
 
+// claudeVersionTimeout bounds how long checkClaudeVersion waits for
+// `claude --version` before killing the subprocess. Var so tests can shorten it.
+var claudeVersionTimeout = 5 * time.Second
+
 // checkClaudeVersion runs `claude --version`, parses the output, and logs a
 // warning if the version is below MinClaudeVersion. It is called in a
-// goroutine so it never blocks startup.
-func checkClaudeVersion() {
-	out, err := exec.Command("claude", "--version").Output()
+// goroutine so it never blocks startup, and is bounded by both parentCtx
+// (cancelled on Manager.Close) and claudeVersionTimeout so a hanging binary
+// cannot leak processes or goroutines.
+func checkClaudeVersion(parentCtx context.Context) {
+	ctx, cancel := context.WithTimeout(parentCtx, claudeVersionTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "claude", "--version")
+	cmd.WaitDelay = 500 * time.Millisecond
+	out, err := cmd.Output()
 	if err != nil {
+		if parentCtx.Err() != nil {
+			// Manager is shutting down; avoid noisy warnings.
+			return
+		}
 		slog.Warn("agent: could not determine Claude Code version; hooks may be unavailable",
 			"err", err, "min_version", MinClaudeVersion)
 		return

@@ -102,7 +102,8 @@ func (d *GeminiCliDriver) Start(ctx context.Context, run Run) (Process, error) {
 	runStart := time.Now()
 
 	waitErr := make(chan error, 1)
-	p := &cliProcess{cmd: cmd, progress: progressCh, stderr: rb, logFile: logFile, waitErr: waitErr}
+	exited := make(chan struct{})
+	p := &cliProcess{cmd: cmd, progress: progressCh, stderr: rb, logFile: logFile, waitErr: waitErr, exited: exited}
 
 	// Stream starts with opening started event to let UI know it initiated.
 	select {
@@ -182,7 +183,7 @@ func (d *GeminiCliDriver) Start(ctx context.Context, run Run) (Process, error) {
 	// buffered output (bounded by readerDrainGrace in case a detached
 	// grandchild still holds inherited stdout/stderr FDs) before closing the
 	// pipe read ends and stashing cmd.Wait()'s result on waitErr.
-	go reapAfterDrain(cmd, &wg, run.RunID, waitErr, stdout, stderr)
+	go reapAfterDrain(cmd, &wg, run.RunID, waitErr, exited, stdout, stderr)
 
 	// Wait and clean up goroutine.
 	go func() {

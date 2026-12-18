@@ -650,3 +650,203 @@ func TestPrecheck_ConfigRoundTrip(t *testing.T) {
 	}
 	t.Logf("elapsed: %v (configured %d s)", elapsed, timeoutSecs)
 }
+
+// ----- checkClaudeVersion lifecycle & precheck drain regression tests --------
+
+// installFakeClaudeScript puts an executable `claude` shell script in a temp
+// directory at the front of PATH for the duration of the test.
+func installFakeClaudeScript(t *testing.T, body string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "claude")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatalf("writing fake claude: %v", err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+}
+
+// TestCheckClaudeVersion_TimesOutHangingBinary verifies that a `claude --version`
+// subprocess that never exits is killed when claudeVersionTimeout expires rather
+// than leaking a goroutine and process indefinitely.
+func TestCheckClaudeVersion_TimesOutHangingBinary(t *testing.T) {
+	installFakeClaudeScript(t, "exec sleep 60")
+
+	oldTimeout := claudeVersionTimeout
+	claudeVersionTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { claudeVersionTimeout = oldTimeout })
+
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		checkClaudeVersion(context.Background())
+	}()
+
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Errorf("checkClaudeVersion took %v, expected ~%v", elapsed, claudeVersionTimeout)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("checkClaudeVersion did not time out on a hanging claude binary")
+	}
+}
+
+// TestManager_Close_CancelsHangingVersionProbe verifies that Manager.Close()
+// cancels an in-flight `claude --version` probe for a claude-mediated manager
+// and waits for it to terminate cleanly, even when claudeVersionTimeout is long.
+func TestManager_Close_CancelsHangingVersionProbe(t *testing.T) {
+	startedFile := filepath.Join(t.TempDir(), "started")
+	installFakeClaudeScript(t, "touch "+startedFile+"\nexec sleep 60")
+
+	oldTimeout := claudeVersionTimeout
+	claudeVersionTimeout = 30 * time.Second
+	t.Cleanup(func() { claudeVersionTimeout = oldTimeout })
+
+	dir := t.TempDir()
+	idx, err := index.Open(filepath.Join(dir, "index.db"), dir, nil)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	defer idx.Close()
+
+	h := hub.New()
+	locks := lock.New(idx, h)
+	agents := []config.AgentConfig{{
+		Name:   "mediated-test",
+		Driver: "claude-mediated",
+	}}
+
+	m := New(agents, 2, idx, nil, h, locks, nil, dir, dir, nil, config.AppAgentConfig{})
+
+	// Wait briefly until the fake claude --version has actually started.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(startedFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	closeDone := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(closeDone)
+		m.Close()
+	}()
+
+	select {
+	case <-closeDone:
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Errorf("Manager.Close() took %v; expected prompt cancellation of version probe", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Manager.Close() hung waiting on version probe")
+	}
+}
+
+// TestManager_NonMediatedSkipsVersionProbe verifies that a Manager with no
+// claude-mediated agents does not spawn `claude --version` at startup.
+func TestManager_NonMediatedSkipsVersionProbe(t *testing.T) {
+	markerFile := filepath.Join(t.TempDir(), "invoked")
+	installFakeClaudeScript(t, "touch "+markerFile+"\necho '2.0.0'")
+
+	dir := t.TempDir()
+	idx, err := index.Open(filepath.Join(dir, "index.db"), dir, nil)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	defer idx.Close()
+
+	h := hub.New()
+	locks := lock.New(idx, h)
+	agents := []config.AgentConfig{{
+		Name:   "cli-test",
+		Driver: "claude-code-cli",
+	}}
+
+	m := New(agents, 2, idx, nil, h, locks, nil, dir, dir, nil, config.AppAgentConfig{})
+	time.Sleep(100 * time.Millisecond)
+	m.Close()
+
+	if _, err := os.Stat(markerFile); err == nil {
+		t.Error("expected checkClaudeVersion to be skipped when no claude-mediated agent is configured")
+	}
+}
+
+// TestPrecheck_KillAndFail_HighVolumeOutputDoesNotDeadlock verifies that when
+// a subprocess fails the permission-mode precheck and emits more stdout lines
+// than progressCh's buffer (64) before terminating, killAndFail drains the
+// progress channel concurrently so proc.Wait() cannot deadlock.
+func TestPrecheck_KillAndFail_HighVolumeOutputDoesNotDeadlock(t *testing.T) {
+	m, cleanup := newTestManager(t)
+	defer cleanup()
+	m.killer = defaultProcessKiller{}
+
+	runID := "high-vol-precheck-fail"
+	lineage := "high-vol-lineage"
+	logPath := filepath.Join(t.TempDir(), runID+".log")
+
+	row := &index.AgentRunRow{
+		RunID:     runID,
+		AgentName: "precheck-agent",
+		Role:      "backend-developer",
+		StartedAt: time.Now(),
+		Status:    "running",
+	}
+	if err := m.idx.InsertAgentRun(row); err != nil {
+		t.Fatalf("InsertAgentRun: %v", err)
+	}
+	if _, err := m.locks.Acquire(lineage, runID, "agent"); err != nil {
+		t.Fatalf("Acquire lock: %v", err)
+	}
+
+	// Emit a failing system/init event immediately followed by 200 extra JSON
+	// lines (> progressCh buffer of 64) before exiting.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	script := `printf '{"type":"system","subtype":"init","permissionMode":"default"}\n'; i=0; while [ $i -lt 200 ]; do printf '{"type":"assistant","i":%d}\n' $i; i=$((i+1)); done`
+	cmd := exec.CommandContext(ctx, "sh", "-c", script)
+	run := Run{
+		RunID:     runID,
+		AgentName: "precheck-agent",
+		Role:      "backend-developer",
+		Driver:    "claude-code-cli",
+		LogPath:   logPath,
+	}
+	proc, err := startCommandProcess(ctx, cmd, run, nil, "sh")
+	if err != nil {
+		t.Fatalf("startCommandProcess: %v", err)
+	}
+
+	m.mu.Lock()
+	m.active[runID] = &activeRun{proc: proc, cancel: cancel}
+	m.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.supervise(ctx, cancel, run, row, lineage)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("supervise deadlocked on precheck failure with high-volume stdout")
+	}
+
+	if row.Status != "failed" {
+		t.Errorf("row.Status = %q, want \"failed\"", row.Status)
+	}
+	if row.FailureReason == nil || *row.FailureReason != "permission_mode_default" {
+		t.Errorf("row.FailureReason = %v, want \"permission_mode_default\"", row.FailureReason)
+	}
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("reading run log: %v", err)
+	}
+	if !strings.Contains(string(data), `"type":"precheck_failure"`) {
+		t.Errorf("run log missing precheck_failure line:\n%s", string(data))
+	}
+}
