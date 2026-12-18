@@ -1,7 +1,7 @@
 ---
 title: Test pipeline does not run the web/ component suite (web/src/**/__tests__)
 type: defect
-status: draft
+status: approved
 lineage: pipeline-missing-web-component-suite
 created: "2026-08-24T11:00:00+10:00"
 priority: high
