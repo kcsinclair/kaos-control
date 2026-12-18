@@ -12,7 +12,7 @@ labels:
     - frontend
 release: KC-Release6
 assignees:
-    - role: devops
+    - role: test-developer
       who: agent
 ---
 
