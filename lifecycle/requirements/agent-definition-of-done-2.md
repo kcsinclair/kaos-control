@@ -162,4 +162,7 @@ None. The proposed capabilities operate strictly within the recorded architectur
 ## Open Questions
 
 - Should milestone commit references be restricted strictly to commits authored by the specific agent run, or should any commit on the lineage branch since the plan was created count towards satisfaction? *(Recommendation: Count all commits on the lineage branch since the plan entered `in-development`, avoiding penalties when multiple runs contribute to the same plan).*
+
+> Accept recommendation
+
 - Should manual milestones block the overall release or parent requirement gating, even though they do not block the developer agent from finishing its run? *(Recommendation: Yes; parent requirement gates should require all milestones, including manual ones, to be checked off by an approver before release packaging).*
