@@ -171,15 +171,19 @@ func (s *Server) handleStartAgentRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		TargetPath string `json:"target_path"`
-		Role       string `json:"role"`
+		TargetPath   string `json:"target_path"`
+		Role         string `json:"role"`
+		ResumePrompt string `json:"resume_prompt"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("bad_request", "invalid JSON: "+err.Error()))
 		return
 	}
 
-	runID, err := p.Agents.StartRun(r.Context(), name, req.TargetPath, req.Role, user)
+	runID, err := p.Agents.StartRunWithOptions(r.Context(), name, req.TargetPath, agent.StartRunOptions{
+		Role:         req.Role,
+		ResumePrompt: req.ResumePrompt,
+	}, user)
 	if err != nil {
 		switch err {
 		case agent.ErrNotFound:

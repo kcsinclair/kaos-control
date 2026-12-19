@@ -52,6 +52,8 @@ type Job struct {
 	EnqueuedAt   time.Time `json:"enqueued_at"`
 	StartedAt    time.Time `json:"started_at,omitempty"`
 	FinishedAt   time.Time `json:"finished_at,omitempty"`
-	Position     int64     `json:"position"`
-	EnqueuedBy   string    `json:"enqueued_by"`
+	Position          int64     `json:"position"`
+	EnqueuedBy        string    `json:"enqueued_by"`
+	ResumePrompt      string    `json:"resume_prompt,omitempty"`
+	AutoContinueCount int       `json:"auto_continue_count,omitempty"`
 }

@@ -35,6 +35,7 @@ import (
 	"github.com/kaos-control/kaos-control/internal/directives"
 	khttp "github.com/kaos-control/kaos-control/internal/http"
 	"github.com/kaos-control/kaos-control/internal/hub"
+	"github.com/kaos-control/kaos-control/internal/index"
 	"github.com/kaos-control/kaos-control/internal/initcmd"
 	"github.com/kaos-control/kaos-control/internal/migratecmd"
 	"github.com/kaos-control/kaos-control/internal/project"
@@ -431,6 +432,38 @@ func run() error {
 				},
 				MarkAwaitingOperatorDecision: func(agentName, jobID string) error {
 					return p.Operations().SetAwaitingOperatorDecision(agentName, jobID)
+				},
+				StartRunWithOptions: func(runCtx context.Context, agentName, targetPath, resumePrompt string, autoContinueCount int) (string, error) {
+					return p.Agents.StartRunWithOptions(runCtx, agentName, targetPath, agent.StartRunOptions{
+						ResumePrompt:      resumePrompt,
+						AutoContinueCount: autoContinueCount,
+					}, nil)
+				},
+				MaxAutoContinues: func(agentName string) int {
+					ag, ok := p.Agents.GetAgent(agentName)
+					if !ok || ag == nil {
+						return 0
+					}
+					return config.EffectiveDefinitionOfDone(p.Config(), *ag).MaxAutoContinues
+				},
+				RecordFeedEvent: func(eventType, actor, artifactPath, runID, summary string) {
+					ev := &index.EventRow{
+						EventType: eventType,
+						Timestamp: time.Now().Unix(),
+						Actor:     actor,
+						Summary:   summary,
+					}
+					if artifactPath != "" {
+						ap := artifactPath
+						ev.ArtifactPath = &ap
+					}
+					if runID != "" {
+						rid := runID
+						ev.RunID = &rid
+					}
+					if err := p.Idx.InsertEvent(ev); err == nil && p.Hub != nil {
+						p.Hub.Broadcast(hub.Event{Type: "feed.new", Payload: ev})
+					}
 				},
 			}, true
 		}

@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
+	"github.com/kaos-control/kaos-control/internal/artifact"
 	"github.com/kaos-control/kaos-control/internal/hub"
 )
 
@@ -152,6 +154,18 @@ type ProjectAccess struct {
 	// suspected partial commit (FR-7.3). Only called when DetectPartialCommit
 	// is set and returns true.
 	MarkAwaitingOperatorDecision func(agentName, jobID string) error
+
+	// ---- Definition of Done auto-continue & resume (agent-definition-of-done BE-5) ----
+
+	// StartRunWithOptions starts an agent run with an optional resume prompt
+	// and auto-continue counter. Optional; falls back to StartRun when nil.
+	StartRunWithOptions func(ctx context.Context, agentName, targetPath, resumePrompt string, autoContinueCount int) (string, error)
+	// MaxAutoContinues returns the resolved definition_of_done.max_auto_continues
+	// for agentName (0 when disabled or nil).
+	MaxAutoContinues func(agentName string) int
+	// RecordFeedEvent records an operator notification event in the project
+	// feed (e.g. agent_stalled, agent_auto_continue_exhausted). Optional.
+	RecordFeedEvent func(eventType, actor, artifactPath, runID, summary string)
 }
 
 // FailoverPolicy is the subset of config.ProviderFailoverConfig /
@@ -339,10 +353,15 @@ func (d *Dispatcher) processNext(ctx context.Context) {
 	}
 
 	if status := pa.ArtifactStatus(job.ArtifactPath); status != "approved" {
-		// Rate-limit retries (attempts > 1) have already been validated at first
-		// enqueue. The active_status transition performed by StartRun (e.g.
-		// approved → clarifying) should not block re-runs after a rate-limit pause.
-		if job.Attempts <= 1 {
+		// Resume/continuation jobs (carrying a resume prompt or auto-continue
+		// counter) are explicitly permitted to dispatch when the plan is
+		// already in-development (FR-4.2 / FR-6.3).
+		isResumeJob := job.ResumePrompt != "" || job.AutoContinueCount > 0
+		if isResumeJob && status == "in-development" {
+			slog.Debug("queue: resume/continuation job dispatching on in-development artifact",
+				"job_id", job.ID, "artifact", job.ArtifactPath, "auto_continue_count", job.AutoContinueCount)
+		} else if job.Attempts <= 1 {
+			// Fresh non-resume jobs require status == approved.
 			reason := "status_changed_to:" + status
 			if status == "" {
 				reason = "artifact_not_found"
@@ -352,10 +371,14 @@ func (d *Dispatcher) processNext(ctx context.Context) {
 			_ = d.store.MarkTerminal(job.ID, StateSkipped, reason)
 			d.broadcastJobEvent("queue.finished", job, "skipped")
 			return
+		} else {
+			// Rate-limit retries (attempts > 1) have already been validated at first
+			// enqueue. The active_status transition performed by StartRun (e.g.
+			// approved → clarifying) should not block re-runs after a rate-limit pause.
+			slog.Debug("queue: rate-limit retry bypassing status gate",
+				"job_id", job.ID, "artifact", job.ArtifactPath, "status", status,
+				"attempts", job.Attempts)
 		}
-		slog.Debug("queue: rate-limit retry bypassing status gate",
-			"job_id", job.ID, "artifact", job.ArtifactPath, "status", status,
-			"attempts", job.Attempts)
 	}
 
 	d.broadcastJobEvent("queue.started", job, "running")
@@ -378,7 +401,12 @@ func (d *Dispatcher) processNext(ctx context.Context) {
 		go d.watchRunEvents(ctx, evCh, pa.Hub, runDone, runIDCh)
 	}
 
-	runID, err := pa.StartRun(ctx, job.AgentName, job.ArtifactPath)
+	var runID string
+	if pa.StartRunWithOptions != nil {
+		runID, err = pa.StartRunWithOptions(ctx, job.AgentName, job.ArtifactPath, job.ResumePrompt, job.AutoContinueCount)
+	} else {
+		runID, err = pa.StartRun(ctx, job.AgentName, job.ArtifactPath)
+	}
 	if err != nil {
 		slog.Warn("queue: start run failed", "job_id", job.ID, "err", err)
 		// A classified start failure (the provider account is out of credit)
@@ -436,6 +464,10 @@ func (d *Dispatcher) processNext(ctx context.Context) {
 
 	switch result.kind {
 	case "completed":
+		if result.CompletionStatus == "partial" {
+			d.handlePartialCompletion(job, pa, result)
+			return
+		}
 		_ = d.store.MarkTerminal(job.ID, StateCompleted, "")
 		d.broadcastJobEvent("queue.finished", job, "completed")
 	case "rate_limit":
@@ -488,6 +520,140 @@ type runResult struct {
 	// Empty for an unclassified failure. Used to resolve the
 	// agent-switchover-and-failover event -> action policy.
 	FailureReason string
+
+	// Definition of Done outcome fields parsed from agent.finished (BE-5).
+	RunID               string
+	CompletionStatus    string
+	MilestonesCompleted []string
+	MilestonesRemaining []string
+	AutoContinueCount   int
+	NextMilestone       string
+	ForwardProgress     bool
+}
+
+// handlePartialCompletion finishes the current job with reason
+// "partial_completion" and decides whether to auto-continue based on the
+// configured max_auto_continues budget and the FR-4.2 zero-progress guard.
+func (d *Dispatcher) handlePartialCompletion(job *Job, pa ProjectAccess, result runResult) {
+	_ = d.store.MarkTerminal(job.ID, StateCompleted, "partial_completion")
+	d.broadcastJobEvent("queue.finished", job, "completed")
+
+	maxContinues := 0
+	if pa.MaxAutoContinues != nil {
+		maxContinues = pa.MaxAutoContinues(job.AgentName)
+	}
+	if maxContinues <= 0 {
+		return
+	}
+
+	// FR-4.3: budget exhausted — halt continuation and notify operator.
+	if job.AutoContinueCount >= maxContinues {
+		payload := map[string]any{
+			"job_id":               job.ID,
+			"run_id":               result.RunID,
+			"project":              job.Project,
+			"agent":                job.AgentName,
+			"artifact_path":        job.ArtifactPath,
+			"target_path":          job.ArtifactPath,
+			"auto_continue_count":  job.AutoContinueCount,
+			"max_auto_continues":   maxContinues,
+			"milestones_completed": result.MilestonesCompleted,
+			"milestones_remaining": result.MilestonesRemaining,
+		}
+		if pa.Hub != nil {
+			pa.Hub.Broadcast(hub.Event{Type: "agent.auto_continue_exhausted", Payload: payload})
+		}
+		d.broadcast("queue.auto_continue_exhausted", payload)
+		if pa.RecordFeedEvent != nil {
+			summary := fmt.Sprintf("Agent %s reached max auto-continues (%d) on %s with remaining work; human review required",
+				job.AgentName, maxContinues, job.ArtifactPath)
+			pa.RecordFeedEvent("agent_auto_continue_exhausted", job.AgentName, job.ArtifactPath, result.RunID, summary)
+		}
+		return
+	}
+
+	// FR-4.2: zero-progress loop guard — abort immediately if the run made no
+	// new commit and satisfied no new milestone.
+	if !result.ForwardProgress {
+		slog.Warn("queue: partial run made zero forward progress; aborting auto-continue to prevent loop",
+			"job_id", job.ID, "run_id", result.RunID, "agent", job.AgentName, "artifact", job.ArtifactPath)
+		payload := map[string]any{
+			"job_id":               job.ID,
+			"run_id":               result.RunID,
+			"project":              job.Project,
+			"agent":                job.AgentName,
+			"artifact_path":        job.ArtifactPath,
+			"target_path":          job.ArtifactPath,
+			"auto_continue_count":  job.AutoContinueCount,
+			"milestones_completed": result.MilestonesCompleted,
+			"milestones_remaining": result.MilestonesRemaining,
+			"reason":               "zero_forward_progress",
+		}
+		if pa.Hub != nil {
+			pa.Hub.Broadcast(hub.Event{Type: "agent.auto_continue_stalled", Payload: payload})
+		}
+		d.broadcast("queue.auto_continue_stalled", payload)
+		if pa.RecordFeedEvent != nil {
+			summary := fmt.Sprintf("Agent %s stalled on %s (zero new commits or milestones); auto-continue aborted",
+				job.AgentName, job.ArtifactPath)
+			pa.RecordFeedEvent("agent_stalled", job.AgentName, job.ArtifactPath, result.RunID, summary)
+		}
+		return
+	}
+
+	// Forward progress confirmed and budget remains: enqueue continuation job.
+	resumePrompt := artifact.BuildResumePrompt(result.MilestonesCompleted, result.MilestonesRemaining)
+	contJob := Job{
+		ID:                newID(),
+		Project:           job.Project,
+		ArtifactPath:      job.ArtifactPath,
+		AgentName:         job.AgentName,
+		Reason:            "auto_continue",
+		Attempts:          1,
+		EnqueuedAt:        d.cfg.clock(),
+		EnqueuedBy:        "system:auto-continue",
+		ResumePrompt:      resumePrompt,
+		AutoContinueCount: job.AutoContinueCount + 1,
+	}
+	if err := d.store.Enqueue(contJob); err != nil {
+		slog.Error("queue: auto-continue enqueue failed",
+			"job_id", job.ID, "artifact", job.ArtifactPath, "err", err)
+		return
+	}
+	stored, _ := d.store.GetByID(contJob.ID)
+	pos := int64(0)
+	if stored != nil {
+		pos = stored.Position
+	}
+	d.broadcast("queue.added", map[string]any{
+		"id":                  contJob.ID,
+		"project":             contJob.Project,
+		"artifact_path":       contJob.ArtifactPath,
+		"agent_name":          contJob.AgentName,
+		"position":            pos,
+		"reason":              "auto_continue",
+		"auto_continue_count": contJob.AutoContinueCount,
+	})
+	if pa.Hub != nil {
+		pa.Hub.Broadcast(hub.Event{
+			Type: "agent.auto_continue_queued",
+			Payload: map[string]any{
+				"job_id":               contJob.ID,
+				"previous_run_id":      result.RunID,
+				"agent":                contJob.AgentName,
+				"target_path":          contJob.ArtifactPath,
+				"auto_continue_count":  contJob.AutoContinueCount,
+				"max_auto_continues":   maxContinues,
+				"next_milestone":       result.NextMilestone,
+				"resume_prompt":        resumePrompt,
+				"milestones_completed": result.MilestonesCompleted,
+				"milestones_remaining": result.MilestonesRemaining,
+			},
+		})
+	}
+	slog.Info("queue: auto-continue job enqueued",
+		"job_id", contJob.ID, "agent", contJob.AgentName, "artifact", contJob.ArtifactPath,
+		"auto_continue_count", contJob.AutoContinueCount, "max_auto_continues", maxContinues)
 }
 
 // watchRunEvents listens on evCh for agent.finished / agent.failed /
@@ -524,13 +690,19 @@ func (d *Dispatcher) watchRunEvents(ctx context.Context, evCh chan []byte, h *hu
 			var evt struct {
 				Type    string `json:"type"`
 				Payload struct {
-					Status        string `json:"status"`
-					RunID         string `json:"run_id"`
-					RawText       string `json:"raw_text"` // for rate_limit stream events (M4)
-					Kind          string `json:"kind"`     // "rate_limit" | "overloaded" | "unreachable"
-					ResetsAtUnix  int64  `json:"resets_at_unix"`
-					Bucket        string `json:"bucket"`         // "five_hour" | "weekly" | "unknown"
-					FailureReason string `json:"failure_reason"` // agent.FailureReason* on agent.failed
+					Status              string   `json:"status"`
+					RunID               string   `json:"run_id"`
+					RawText             string   `json:"raw_text"` // for rate_limit stream events (M4)
+					Kind                string   `json:"kind"`     // "rate_limit" | "overloaded" | "unreachable"
+					ResetsAtUnix        int64    `json:"resets_at_unix"`
+					Bucket              string   `json:"bucket"`         // "five_hour" | "weekly" | "unknown"
+					FailureReason       string   `json:"failure_reason"` // agent.FailureReason* on agent.failed
+					CompletionStatus    string   `json:"completion_status"`
+					MilestonesCompleted []string `json:"milestones_completed"`
+					MilestonesRemaining []string `json:"milestones_remaining"`
+					AutoContinueCount   int      `json:"auto_continue_count"`
+					NextMilestone       string   `json:"next_milestone"`
+					ForwardProgress     bool     `json:"forward_progress"`
 				} `json:"payload"`
 			}
 			if err := json.Unmarshal(data, &evt); err != nil {
@@ -550,7 +722,16 @@ func (d *Dispatcher) watchRunEvents(ctx context.Context, evCh chan []byte, h *hu
 			switch evt.Type {
 			case "agent.finished":
 				select {
-				case done <- runResult{kind: "completed"}:
+				case done <- runResult{
+					kind:                "completed",
+					RunID:               ourRunID,
+					CompletionStatus:    evt.Payload.CompletionStatus,
+					MilestonesCompleted: evt.Payload.MilestonesCompleted,
+					MilestonesRemaining: evt.Payload.MilestonesRemaining,
+					AutoContinueCount:   evt.Payload.AutoContinueCount,
+					NextMilestone:       evt.Payload.NextMilestone,
+					ForwardProgress:     evt.Payload.ForwardProgress,
+				}:
 				default:
 				}
 				return

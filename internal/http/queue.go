@@ -34,6 +34,7 @@ func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 		Project      string `json:"project"`
 		ArtifactPath string `json:"artifact_path"`
 		Agent        string `json:"agent"`
+		ResumePrompt string `json:"resume_prompt"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("bad_request", "invalid JSON: "+err.Error()))
@@ -81,6 +82,7 @@ func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 		ArtifactPath: req.ArtifactPath,
 		AgentName:    req.Agent,
 		EnqueuedBy:   user.Email,
+		ResumePrompt: req.ResumePrompt,
 	}
 	if err := s.queue.Enqueue(job); err != nil {
 		if err == queue.ErrDuplicateActive {

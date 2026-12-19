@@ -67,6 +67,9 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("queue: applying schema: %w", err)
 	}
+	// Idempotent migrations for agent-definition-of-done BE-5.
+	_, _ = db.Exec(`ALTER TABLE jobs ADD COLUMN resume_prompt TEXT NOT NULL DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE jobs ADD COLUMN auto_continue_count INTEGER NOT NULL DEFAULT 0`)
 	return &Store{db: db}, nil
 }
 
@@ -111,14 +114,16 @@ func (s *Store) Enqueue(j Job) error {
 	// this project+artifact_path (FR3 duplicate suppression).
 	res, err := s.db.Exec(`
 		INSERT INTO jobs (id, project, artifact_path, agent_name, state, reason,
-		                  attempts, enqueued_at, started_at, finished_at, position, enqueued_by)
-		SELECT ?,?,?,?,?,?,?,?,NULL,NULL,?,?
+		                  attempts, enqueued_at, started_at, finished_at, position, enqueued_by,
+		                  resume_prompt, auto_continue_count)
+		SELECT ?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?
 		WHERE NOT EXISTS (
 			SELECT 1 FROM jobs
 			WHERE project = ? AND artifact_path = ? AND state IN ('pending','running')
 		)`,
 		j.ID, j.Project, j.ArtifactPath, j.AgentName, string(StatePending), j.Reason,
 		j.Attempts, j.EnqueuedAt.Unix(), j.Position, j.EnqueuedBy,
+		j.ResumePrompt, j.AutoContinueCount,
 		j.Project, j.ArtifactPath,
 	)
 	if err != nil {
@@ -148,10 +153,12 @@ func (s *Store) EnqueueDirect(j Job) error {
 	}
 	_, err := s.db.Exec(`
 		INSERT INTO jobs (id, project, artifact_path, agent_name, state, reason,
-		                  attempts, enqueued_at, started_at, finished_at, position, enqueued_by)
-		VALUES (?,?,?,?,?,?,?,?,NULL,NULL,?,?)`,
+		                  attempts, enqueued_at, started_at, finished_at, position, enqueued_by,
+		                  resume_prompt, auto_continue_count)
+		VALUES (?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?)`,
 		j.ID, j.Project, j.ArtifactPath, j.AgentName, string(StatePending), j.Reason,
 		j.Attempts, j.EnqueuedAt.Unix(), j.Position, j.EnqueuedBy,
+		j.ResumePrompt, j.AutoContinueCount,
 	)
 	if err != nil {
 		return fmt.Errorf("queue: enqueue direct: %w", err)
@@ -214,7 +221,8 @@ func (s *Store) dequeueWhere(extraWhere string, extraArgs []any) (*Job, error) {
 
 	query := `
 		SELECT id, project, artifact_path, agent_name, state, COALESCE(reason,''),
-		       attempts, enqueued_at, started_at, finished_at, position, enqueued_by
+		       attempts, enqueued_at, started_at, finished_at, position, enqueued_by,
+		       COALESCE(resume_prompt,''), COALESCE(auto_continue_count,0)
 		FROM jobs
 		WHERE state = 'pending'` + extraWhere + `
 		ORDER BY position ASC
@@ -275,7 +283,8 @@ func (s *Store) ListByState(states ...JobState) ([]*Job, error) {
 	}
 	rows, err := s.db.Query(`
 		SELECT id, project, artifact_path, agent_name, state, COALESCE(reason,''),
-		       attempts, enqueued_at, started_at, finished_at, position, enqueued_by
+		       attempts, enqueued_at, started_at, finished_at, position, enqueued_by,
+		       COALESCE(resume_prompt,''), COALESCE(auto_continue_count,0)
 		FROM jobs WHERE state IN (`+placeholders+`) ORDER BY position ASC`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("queue: list by state: %w", err)
@@ -288,7 +297,8 @@ func (s *Store) ListByState(states ...JobState) ([]*Job, error) {
 func (s *Store) ListRecent(n int) ([]*Job, error) {
 	rows, err := s.db.Query(`
 		SELECT id, project, artifact_path, agent_name, state, COALESCE(reason,''),
-		       attempts, enqueued_at, started_at, finished_at, position, enqueued_by
+		       attempts, enqueued_at, started_at, finished_at, position, enqueued_by,
+		       COALESCE(resume_prompt,''), COALESCE(auto_continue_count,0)
 		FROM jobs
 		WHERE state IN ('completed','failed','skipped','cancelled')
 		ORDER BY COALESCE(finished_at, enqueued_at) DESC
@@ -319,7 +329,8 @@ func (s *Store) ListJobs(project string, state JobState, limit int) ([]*Job, err
 	var query strings.Builder
 	query.WriteString(`
 		SELECT id, project, artifact_path, agent_name, state, COALESCE(reason,''),
-		       attempts, enqueued_at, started_at, finished_at, position, enqueued_by
+		       attempts, enqueued_at, started_at, finished_at, position, enqueued_by,
+		       COALESCE(resume_prompt,''), COALESCE(auto_continue_count,0)
 		FROM jobs`)
 	if len(where) > 0 {
 		query.WriteString(" WHERE ")
@@ -359,7 +370,8 @@ func (s *Store) ListJobs(project string, state JobState, limit int) ([]*Job, err
 func (s *Store) GetByID(id string) (*Job, error) {
 	row := s.db.QueryRow(`
 		SELECT id, project, artifact_path, agent_name, state, COALESCE(reason,''),
-		       attempts, enqueued_at, started_at, finished_at, position, enqueued_by
+		       attempts, enqueued_at, started_at, finished_at, position, enqueued_by,
+		       COALESCE(resume_prompt,''), COALESCE(auto_continue_count,0)
 		FROM jobs WHERE id=?`, id)
 	j, err := scanJob(row)
 	if err == sql.ErrNoRows {
@@ -376,7 +388,8 @@ func (s *Store) GetByID(id string) (*Job, error) {
 func (s *Store) FindActiveByPath(project, path string) (*Job, error) {
 	row := s.db.QueryRow(`
 		SELECT id, project, artifact_path, agent_name, state, COALESCE(reason,''),
-		       attempts, enqueued_at, started_at, finished_at, position, enqueued_by
+		       attempts, enqueued_at, started_at, finished_at, position, enqueued_by,
+		       COALESCE(resume_prompt,''), COALESCE(auto_continue_count,0)
 		FROM jobs
 		WHERE project=? AND artifact_path=? AND state IN ('pending','running')
 		LIMIT 1`, project, path)
@@ -485,28 +498,31 @@ type scanner interface {
 
 func scanJob(row scanner) (*Job, error) {
 	var (
-		id, project, artifactPath, agentName, state, reason, enqueuedBy string
-		attempts                                                        int
-		enqueuedAt                                                      int64
-		startedAt, finishedAt                                           sql.NullInt64
-		position                                                        int64
+		id, project, artifactPath, agentName, state, reason, enqueuedBy, resumePrompt string
+		attempts, autoContinueCount                                                   int
+		enqueuedAt                                                                    int64
+		startedAt, finishedAt                                                         sql.NullInt64
+		position                                                                      int64
 	)
 	err := row.Scan(&id, &project, &artifactPath, &agentName, &state, &reason,
-		&attempts, &enqueuedAt, &startedAt, &finishedAt, &position, &enqueuedBy)
+		&attempts, &enqueuedAt, &startedAt, &finishedAt, &position, &enqueuedBy,
+		&resumePrompt, &autoContinueCount)
 	if err != nil {
 		return nil, err
 	}
 	j := &Job{
-		ID:           id,
-		Project:      project,
-		ArtifactPath: artifactPath,
-		AgentName:    agentName,
-		State:        JobState(state),
-		Reason:       reason,
-		Attempts:     attempts,
-		EnqueuedAt:   time.Unix(enqueuedAt, 0),
-		Position:     position,
-		EnqueuedBy:   enqueuedBy,
+		ID:                id,
+		Project:           project,
+		ArtifactPath:      artifactPath,
+		AgentName:         agentName,
+		State:             JobState(state),
+		Reason:            reason,
+		Attempts:          attempts,
+		EnqueuedAt:        time.Unix(enqueuedAt, 0),
+		Position:          position,
+		EnqueuedBy:        enqueuedBy,
+		ResumePrompt:      resumePrompt,
+		AutoContinueCount: autoContinueCount,
 	}
 	if startedAt.Valid {
 		j.StartedAt = time.Unix(startedAt.Int64, 0)
