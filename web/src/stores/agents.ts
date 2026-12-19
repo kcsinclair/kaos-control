@@ -3,11 +3,13 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import * as agentsApi from '@/api/agents'
+import { useUiStore } from '@/stores/ui'
 import type {
   AgentRunRow,
   AgentSummary,
   AgentMilestoneReport,
   AgentMilestoneUpdatePayload,
+  CompletionStatus,
   RunResult,
   PermissionDecision,
   QuotaStatusPayload,
@@ -296,8 +298,9 @@ export const useAgentsStore = defineStore('agents', () => {
     agentName: string,
     targetPath?: string,
     role?: string,
+    resumePrompt?: string,
   ): Promise<string> {
-    const data = await agentsApi.startRun(project, agentName, targetPath, role)
+    const data = await agentsApi.startRun(project, agentName, targetPath, role, resumePrompt)
     return data.run_id
   }
 
@@ -325,6 +328,34 @@ export const useAgentsStore = defineStore('agents', () => {
         runs.value[idx] = { ...runs.value[idx], warmup_state: 'model_loading', warmup_message: details ?? null }
       } else {
         pendingWarmup.value.set(targetPath, { state: 'model_loading', details })
+      }
+      return
+    }
+
+    // Auto-continue lifecycle events (agent-definition-of-done FR-4.2 / FR-4.3).
+    // Surface operator notifications via useUiStore; these may carry job_id or
+    // previous_run_id instead of run_id.
+    if (
+      type === 'agent.auto_continue_stalled' ||
+      type === 'agent.auto_continue_exhausted' ||
+      type === 'agent.auto_continue_queued'
+    ) {
+      const ui = useUiStore()
+      const agent = (payload.agent as string) || 'Agent'
+      const target = (payload.target_path as string) || (payload.artifact_path as string) || ''
+      const targetLabel = target ? ` on ${target.split('/').pop()}` : ''
+      if (type === 'agent.auto_continue_stalled') {
+        ui.error(`${agent} stalled${targetLabel} (zero forward progress); auto-continue aborted.`)
+      } else if (type === 'agent.auto_continue_exhausted') {
+        const max = payload.max_auto_continues as number | undefined
+        const maxLabel = typeof max === 'number' ? ` (${max})` : ''
+        ui.error(`${agent} reached max auto-continues${maxLabel}${targetLabel}; human review required.`)
+      } else {
+        const attempt = payload.auto_continue_count as number | undefined
+        const nextMs = payload.next_milestone as string | undefined
+        const attemptLabel = typeof attempt === 'number' ? ` #${attempt}` : ''
+        const nextLabel = nextMs ? ` starting at ${nextMs}` : ''
+        ui.info(`Auto-continue${attemptLabel} queued for ${agent}${targetLabel}${nextLabel}.`)
       }
       return
     }
@@ -391,17 +422,26 @@ export const useAgentsStore = defineStore('agents', () => {
       const existingRun = idx >= 0 ? runs.value[idx] : undefined
       const prevSnap = milestoneProgressByRun.value.get(runId)
 
-      const completed = dedupeMilestoneIds([
-        ...(existingRun?.milestones_completed ?? []),
-        ...(prevSnap?.milestones_completed ?? []),
-        ...(Array.isArray(ev.milestones_completed) ? ev.milestones_completed : []),
-        ...(ev.milestone ? [ev.milestone] : []),
-      ])
+      // When completion_status is present (authoritative end-of-run DoD
+      // evaluation), trust the verified completed/remaining lists directly;
+      // otherwise merge incrementally with live MCP report_progress snapshots.
+      const isAuthoritativeDoD = ev.completion_status !== undefined
+      const completed = isAuthoritativeDoD && Array.isArray(ev.milestones_completed)
+        ? dedupeMilestoneIds(ev.milestones_completed)
+        : dedupeMilestoneIds([
+            ...(existingRun?.milestones_completed ?? []),
+            ...(prevSnap?.milestones_completed ?? []),
+            ...(Array.isArray(ev.milestones_completed) ? ev.milestones_completed : []),
+            ...(ev.milestone ? [ev.milestone] : []),
+          ])
       const completedSet = new Set(completed)
       const rawRemaining = Array.isArray(ev.milestones_remaining)
         ? ev.milestones_remaining
         : (existingRun?.milestones_remaining ?? prevSnap?.milestones_remaining ?? [])
       const remaining = dedupeMilestoneIds(rawRemaining).filter((id) => !completedSet.has(id))
+      const manual = Array.isArray(ev.milestones_manual)
+        ? dedupeMilestoneIds(ev.milestones_manual)
+        : (existingRun?.milestones_manual ?? prevSnap?.milestones_manual)
 
       const resolvedTotal =
         typeof ev.milestones_total === 'number' && ev.milestones_total > 0
@@ -409,6 +449,16 @@ export const useAgentsStore = defineStore('agents', () => {
           : (existingRun?.milestones_total ??
               prevSnap?.milestones_total ??
               (typeof ev.milestones_total === 'number' ? ev.milestones_total : undefined))
+
+      const resolvedCompletionStatus: CompletionStatus | null | undefined =
+        ev.completion_status !== undefined
+          ? ev.completion_status
+          : (existingRun?.completion_status ?? prevSnap?.completion_status)
+
+      const resolvedAutoContinueCount =
+        typeof ev.auto_continue_count === 'number'
+          ? ev.auto_continue_count
+          : (existingRun?.auto_continue_count ?? prevSnap?.auto_continue_count)
 
       const timestamp = ev.timestamp || new Date().toISOString()
       const baseReports =
@@ -431,14 +481,20 @@ export const useAgentsStore = defineStore('agents', () => {
         run_id: runId,
         agent: ev.agent ?? existingRun?.agent_name ?? prevSnap?.agent ?? '',
         ...(targetPath ? { target_path: targetPath } : {}),
-        milestone: ev.milestone ?? prevSnap?.milestone ?? '',
+        ...(ev.milestone ?? prevSnap?.milestone ? { milestone: ev.milestone ?? prevSnap?.milestone } : {}),
         ...(ev.next ? { next: ev.next } : {}),
         ...(ev.note ? { note: ev.note } : {}),
+        ...(resolvedCompletionStatus ? { completion_status: resolvedCompletionStatus } : {}),
         ...(resolvedTotal !== undefined && resolvedTotal !== null
           ? { milestones_total: resolvedTotal }
           : {}),
         milestones_completed: completed,
         milestones_remaining: remaining,
+        ...(manual ? { milestones_manual: manual } : {}),
+        ...(resolvedAutoContinueCount !== undefined
+          ? { auto_continue_count: resolvedAutoContinueCount }
+          : {}),
+        ...(ev.marker_mismatch !== undefined ? { marker_mismatch: ev.marker_mismatch } : {}),
         timestamp,
       }
       milestoneProgressByRun.value.set(runId, snapshot)
@@ -446,9 +502,16 @@ export const useAgentsStore = defineStore('agents', () => {
       if (idx >= 0) {
         runs.value[idx] = {
           ...runs.value[idx],
+          ...(resolvedCompletionStatus !== undefined
+            ? { completion_status: resolvedCompletionStatus }
+            : {}),
           milestones_total: resolvedTotal ?? null,
           milestones_completed: completed,
           milestones_remaining: remaining,
+          ...(manual !== undefined ? { milestones_manual: manual } : {}),
+          ...(resolvedAutoContinueCount !== undefined
+            ? { auto_continue_count: resolvedAutoContinueCount }
+            : {}),
           milestone_reports: updatedReports,
         }
       }
@@ -493,6 +556,14 @@ export const useAgentsStore = defineStore('agents', () => {
             Array.isArray(payload.milestones_remaining)
               ? (payload.milestones_remaining as string[])
               : existing.milestones_remaining,
+          milestones_manual:
+            Array.isArray(payload.milestones_manual)
+              ? (payload.milestones_manual as string[])
+              : existing.milestones_manual,
+          auto_continue_count:
+            typeof payload.auto_continue_count === 'number'
+              ? payload.auto_continue_count
+              : existing.auto_continue_count,
           milestone_reports:
             Array.isArray(payload.milestone_reports)
               ? (payload.milestone_reports as AgentMilestoneReport[])
@@ -512,7 +583,10 @@ export const useAgentsStore = defineStore('agents', () => {
     // Refresh per-artifact run list when a relevant event arrives.
     if (
       artifactRunsPath.value &&
-      (type === 'agent.started' || type === 'agent.finished' || type === 'agent.failed')
+      (type === 'agent.started' ||
+        type === 'agent.milestone_update' ||
+        type === 'agent.finished' ||
+        type === 'agent.failed')
     ) {
       const eventTargetPath = (payload.target_path as string) ?? (payload.lineage as string) ?? ''
       if (eventTargetPath === artifactRunsPath.value) {

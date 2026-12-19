@@ -158,6 +158,27 @@ export interface ArtifactFrontmatter {
   rice_impact?: number
   rice_confidence?: number
   rice_effort?: number
+  manual_milestones?: string[]
+  manual_milestones_approved?: string[]
+}
+
+export type CompletionStatus = 'complete' | 'partial' | 'exempt'
+
+export interface DefinitionOfDoneConfig {
+  milestones?: boolean
+  completion_marker?: boolean
+  max_auto_continues?: number
+}
+
+export interface MilestoneProgressSummary {
+  last_run_id: string
+  agent_name: string
+  completion_status: CompletionStatus
+  milestones_total: number
+  milestones_completed: string[]
+  milestones_remaining: string[]
+  milestones_manual?: string[]
+  auto_continue_count: number
 }
 
 export interface ArtifactRow {
@@ -176,6 +197,7 @@ export interface ArtifactRow {
   agent_run_count: number
   active_agent_status?: 'running' | 'queued'
   rice_score?: number
+  milestone_progress?: MilestoneProgressSummary | null
 }
 
 export interface ArtifactDetail extends ArtifactRow {
@@ -240,6 +262,7 @@ export interface AgentConfig {
   timeout_minutes?: number
   git_identity?: { name?: string; email?: string }
   prompt_templates?: Record<string, string>
+  definition_of_done?: DefinitionOfDoneConfig
 }
 
 export interface AgentSummary {
@@ -269,6 +292,7 @@ export interface AgentSummary {
   primary_model?: string
   is_failover?: boolean
   mcp_allowed_tools?: string[]
+  definition_of_done?: DefinitionOfDoneConfig
 }
 
 export interface DenialRecord {
@@ -332,18 +356,22 @@ export interface AgentMilestoneReport {
   timestamp: string
 }
 
-/** Payload for the `agent.milestone_update` WS event (mirrors internal/agent.MilestoneUpdate verbatim). */
+/** Payload for the `agent.milestone_update` WS event (covers both MCP report_progress and DoD end-of-run updates). */
 export interface AgentMilestoneUpdatePayload {
   run_id: string
   agent: string
   target_path?: string
-  milestone: string
+  milestone?: string
   next?: string
   note?: string
+  completion_status?: CompletionStatus
   milestones_total?: number
   milestones_completed: string[]
   milestones_remaining?: string[]
-  timestamp: string
+  milestones_manual?: string[]
+  auto_continue_count?: number
+  marker_mismatch?: boolean
+  timestamp?: string
 }
 
 export interface AgentRunRow {
@@ -383,10 +411,12 @@ export interface AgentRunRow {
   warmup_state?: WarmupState | null
   warmup_message?: string | null
   /** Milestone & definition-of-done tracking (mcp-interface BE-1 / agent-definition-of-done). */
-  completion_status?: 'complete' | 'partial' | 'exempt' | null
+  completion_status?: CompletionStatus | null
   milestones_total?: number | null
   milestones_completed?: string[] | null
   milestones_remaining?: string[] | null
+  milestones_manual?: string[] | null
+  auto_continue_count?: number
   milestone_reports?: AgentMilestoneReport[] | null
 }
 
@@ -587,6 +617,9 @@ export type WsEventType =
   | 'agent.failed'
   | 'agent.permission'
   | 'agent.milestone_update'
+  | 'agent.auto_continue_queued'
+  | 'agent.auto_continue_stalled'
+  | 'agent.auto_continue_exhausted'
   | 'feed.new'
   | 'pipeline.run.started'
   | 'pipeline.step.started'
@@ -768,6 +801,7 @@ export interface AgentUsageBucketPoint {
   run_count: number
   success_count: number
   failure_count: number
+  partial_count?: number
   mean_duration_ms: number | null
   mean_cost_usd: number | null
   mean_output_tokens_per_second: number | null
@@ -779,6 +813,9 @@ export interface AgentUsageGroupSummary {
   run_count: number
   success_count: number
   failure_count: number
+  partial_count?: number
+  partial_rate?: number
+  auto_continued_count?: number
   metrics_unavailable_count: number
   total_cost_usd: number
   total_input_cost_usd: number

@@ -15,6 +15,8 @@ export interface QueueJob {
   finished_at?: string
   position: number
   enqueued_by: string
+  resume_prompt?: string
+  auto_continue_count?: number
 }
 
 export interface QueueSnapshot {
@@ -43,7 +45,13 @@ export const listQueueJobs = (params?: ListQueueJobsParams) => {
   return api.get<{ jobs: QueueJob[] }>(`/queue/jobs${qs ? '?' + qs : ''}`)
 }
 
-export const enqueue = (b: { project: string; artifact_path: string; agent: string }) =>
+export const enqueue = (b: {
+  project: string
+  artifact_path: string
+  agent: string
+  resume_prompt?: string
+  auto_continue_count?: number
+}) =>
   api.post<{ id: string; position: number }>('/queue', b)
 
 export const cancelQueue = (id: string) => api.delete<void>(`/queue/${id}`)

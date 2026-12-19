@@ -119,3 +119,13 @@ export function getAllowedTargets(project: string, path: string) {
     `/p/${encodeURIComponent(project)}/artifacts/${path}/allowed-targets`,
   )
 }
+
+export function approveManualMilestone(
+  project: string,
+  relPath: string,
+  milestoneId: string,
+) {
+  return api.post<{ artifact: ArtifactRow; manual_milestones_approved: string[] }>(
+    `/p/${encodeURIComponent(project)}/artifacts/${relPath}/manual-milestones/${encodeURIComponent(milestoneId)}/approve`,
+  )
+}

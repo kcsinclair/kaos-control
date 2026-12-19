@@ -172,7 +172,13 @@ export const useQueueStore = defineStore('queue', () => {
     }
   }
 
-  async function enqueue(args: { project: string; artifact_path: string; agent: string }) {
+  async function enqueue(args: {
+    project: string
+    artifact_path: string
+    agent: string
+    resume_prompt?: string
+    auto_continue_count?: number
+  }) {
     _subscribe()
     const result = await queueApi.enqueue(args)
     // Optimistically insert the new job so the queued badge appears immediately,
@@ -189,6 +195,10 @@ export const useQueueStore = defineStore('queue', () => {
         attempts: 0,
         enqueued_at: new Date().toISOString(),
         enqueued_by: '',
+        ...(args.resume_prompt ? { resume_prompt: args.resume_prompt } : {}),
+        ...(args.auto_continue_count !== undefined
+          ? { auto_continue_count: args.auto_continue_count }
+          : {}),
       })
       snapshot.value.pending.sort((a, b) => a.position - b.position)
     }
