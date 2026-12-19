@@ -50,13 +50,84 @@ func isLocalIdentity(ctx context.Context) bool {
 	return v
 }
 
+// mcpAgentIdentity stores the verified identity of an active in-run agent
+// authenticating to an MCP endpoint via X-Kaos-Run-Id + Bearer run secret.
+type mcpAgentIdentity struct {
+	RunID           string
+	AgentName       string
+	ProjectName     string
+	Roles           []string
+	MCPAllowedTools []string
+}
+
+type mcpAgentContextKey struct{}
+
+func mcpAgentFromCtx(ctx context.Context) *mcpAgentIdentity {
+	v, _ := ctx.Value(mcpAgentContextKey{}).(*mcpAgentIdentity)
+	return v
+}
+
+// isMCPPath reports whether path targets a root or project-scoped MCP endpoint.
+func isMCPPath(path string) bool {
+	if path == "/mcp" || strings.HasPrefix(path, "/mcp/") {
+		return true
+	}
+	if strings.HasPrefix(path, "/api/p/") {
+		if strings.HasSuffix(path, "/mcp") || strings.HasSuffix(path, "/mcp/sse") {
+			return true
+		}
+	}
+	return false
+}
+
 // sessionMiddleware reads the session cookie and injects the user into the context.
 // If no valid session cookie is found, it falls back to checking an
 // Authorization: Bearer <token> header. Bearer-authenticated requests are
 // flagged in context so csrfMiddleware can skip CSRF enforcement.
-// It is a no-op when the server has no auth store configured.
+// On MCP endpoints (/mcp, /mcp/*, /api/p/*/mcp*), session cookies are ignored
+// (per FR-1) and authentication accepts only per-run agent secrets, Bearer user
+// tokens, or loopback X-Kaos-Local-User.
+// It is a no-op for non-MCP paths when the server has no auth store configured.
 func (s *Server) sessionMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isMCPPath(r.URL.Path) {
+			// 1. In-run agent secret (X-Kaos-Run-Id + Bearer <run-secret>).
+			if hdr := r.Header.Get("Authorization"); strings.HasPrefix(hdr, "Bearer ") {
+				token := strings.TrimPrefix(hdr, "Bearer ")
+				if runID := strings.TrimSpace(r.Header.Get("X-Kaos-Run-Id")); runID != "" {
+					if ag := s.validateActiveAgentRun(runID, token); ag != nil {
+						ctx := context.WithValue(r.Context(), mcpAgentContextKey{}, ag)
+						next.ServeHTTP(w, r.WithContext(ctx))
+						return
+					}
+				}
+				// 2. Bearer user token.
+				if s.cfg.Auth != nil {
+					if user, _ := s.cfg.Auth.ValidateToken(token); user != nil {
+						ctx := context.WithValue(r.Context(), userContextKey, user)
+						ctx = context.WithValue(ctx, bearerContextKey{}, true)
+						next.ServeHTTP(w, r.WithContext(ctx))
+						return
+					}
+				}
+			}
+			// 3. Loopback X-Kaos-Local-User (gated strictly by raw TCP peer RemoteAddr).
+			if s.cfg.Auth != nil {
+				if email := r.Header.Get("X-Kaos-Local-User"); email != "" && isLoopback(r.RemoteAddr) {
+					if user, _ := s.cfg.Auth.GetUser(email); user != nil {
+						ctx := context.WithValue(r.Context(), userContextKey, user)
+						ctx = context.WithValue(ctx, localIdentityContextKey{}, true)
+						next.ServeHTTP(w, r.WithContext(ctx))
+						return
+					}
+				}
+			}
+			// Cookie-only or unauthenticated MCP requests proceed with no auth
+			// context so requireAuth rejects them with 401 Unauthorized.
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		if s.cfg.Auth != nil {
 			// 1. Try session cookie.
 			if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
@@ -103,6 +174,12 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// MCP endpoints never accept session cookies; bearer/agent/loopback
+		// requests are CSRF-exempt and unauthenticated requests 401 in requireAuth.
+		if isMCPPath(r.URL.Path) || mcpAgentFromCtx(r.Context()) != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
 		// Bearer-authenticated and local-identity requests are not vulnerable to CSRF.
 		if isBearerAuth(r.Context()) || isLocalIdentity(r.Context()) {
 			next.ServeHTTP(w, r)
@@ -146,12 +223,24 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 
-		// Exempt: anything not under /api/. The SPA shell (index.html, assets,
-		// and all client-side routes like /login or /p/<project>/...) is served
-		// by handleFrontend and must always load so the client-side router can
-		// redirect unauthenticated users to /login on its own.
-		if !strings.HasPrefix(path, "/api/") {
+		// Exempt: anything not under /api/ and not an MCP endpoint. The SPA
+		// shell (index.html, assets, and all client-side routes like /login or
+		// /p/<project>/...) is served by handleFrontend and must always load so
+		// the client-side router can redirect unauthenticated users to /login.
+		if !strings.HasPrefix(path, "/api/") && !isMCPPath(path) {
 			next.ServeHTTP(w, r)
+			return
+		}
+
+		// MCP endpoints (root /mcp* and /api/p/{project}/mcp*) require Bearer
+		// token, active in-run agent secret, or loopback local identity.
+		if isMCPPath(path) {
+			ctx := r.Context()
+			if mcpAgentFromCtx(ctx) != nil || isBearerAuth(ctx) || (isLocalIdentity(ctx) && isLoopback(r.RemoteAddr)) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
 

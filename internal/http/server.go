@@ -20,6 +20,7 @@ import (
 	"github.com/kaos-control/kaos-control/internal/auth"
 	"github.com/kaos-control/kaos-control/internal/config"
 	"github.com/kaos-control/kaos-control/internal/hub"
+	"github.com/kaos-control/kaos-control/internal/mcp"
 	"github.com/kaos-control/kaos-control/internal/project"
 	"github.com/kaos-control/kaos-control/internal/queue"
 )
@@ -53,6 +54,10 @@ type Server struct {
 	appCfgMu   sync.RWMutex
 	appCfg     *config.App
 	appCfgPath string
+
+	// Built-in Model Context Protocol (MCP) server and HTTP/SSE transport.
+	mcpServer    *mcp.Server
+	mcpTransport *mcp.HTTPTransport
 }
 
 // ServerConfig holds what the HTTP layer needs.
@@ -124,6 +129,8 @@ func New(cfg ServerConfig, projects map[string]*project.Project) *Server {
 		dataDir:        cfg.DataDir,
 		openOpts:       cfg.ProjectOpenOptions,
 	}
+	s.mcpServer = mcp.NewServer(Version, newHTTPMCPBackend(s))
+	s.mcpTransport = mcp.NewHTTPTransport(s.mcpServer)
 	s.router = s.buildRouter()
 	s.httpSrv = &http.Server{
 		Addr:         cfg.Listen,
@@ -403,6 +410,12 @@ func (s *Server) buildRouter() chi.Router {
 				r.Get("/devops/pipelines/{slug}/runs/{run_id}/log", s.handleGetPipelineRunLog)
 				r.Get("/devops/runs/{run_id}", s.handleGetRunLog)
 
+				// Project-scoped MCP endpoints (bound to {project})
+				r.Post("/mcp", s.handleProjectMCPPost)
+				r.Get("/mcp", s.handleProjectMCPGet)
+				r.Delete("/mcp", s.handleProjectMCPDelete)
+				r.Get("/mcp/sse", s.handleProjectMCPGet)
+
 				// Scheduler
 				r.Route("/scheduler", func(r chi.Router) {
 					r.Get("/jobs", s.handleListSchedulerJobs)
@@ -418,6 +431,12 @@ func (s *Server) buildRouter() chi.Router {
 				})
 			})
 		})
+
+		// Root MCP endpoints (registered before SPA catch-all handleFrontend)
+		r.Post("/mcp", s.handleMCPPost)
+		r.Get("/mcp", s.handleMCPGet)
+		r.Delete("/mcp", s.handleMCPDelete)
+		r.Get("/mcp/sse", s.handleMCPGet)
 
 		r.Get("/*", s.handleFrontend)
 	}) // end auth group
