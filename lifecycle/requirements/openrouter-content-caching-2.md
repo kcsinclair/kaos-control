@@ -1,7 +1,7 @@
 ---
 title: OpenRouter Content Caching for Google and Anthropic Models
 type: requirement
-status: draft
+status: approved
 lineage: openrouter-content-caching
 created: "2026-09-04T20:15:00+10:00"
 priority: normal
