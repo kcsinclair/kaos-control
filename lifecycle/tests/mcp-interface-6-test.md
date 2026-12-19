@@ -1,7 +1,7 @@
 ---
 title: "Model Context Protocol (MCP) Interface — Integration and Unit Test Suite"
 type: test
-status: approved
+status: in-qa
 lineage: mcp-interface
 parent: lifecycle/test-plans/mcp-interface-5-test.md
 created: "2026-12-19T08:35:00Z"
