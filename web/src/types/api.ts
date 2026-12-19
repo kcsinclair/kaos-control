@@ -511,6 +511,14 @@ export interface GitStatusResponse {
   head_when?: string
 }
 
+/** Associated git commit metadata (mirrors internal/git.CommitInfo). */
+export interface CommitInfo {
+  sha: string
+  message: string
+  author: string
+  when: string
+}
+
 /**
  * Payload for the `agent.status` WS event (mirrors
  * Manager.preflightModelAvailability's broadcast verbatim — local-model-

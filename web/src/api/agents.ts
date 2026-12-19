@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { api } from './client'
-import type { AgentSummary, AgentRunRow, RunResult } from '@/types/api'
+import type { AgentSummary, AgentRunRow, CommitInfo, RunResult } from '@/types/api'
 
 export function listAgents(project: string) {
   return api.get<{ agents: AgentSummary[] }>(`/p/${encodeURIComponent(project)}/agents`)
@@ -17,10 +17,11 @@ export function startRun(project: string, agentName: string, targetPath?: string
   )
 }
 
-export function listRuns(project: string, status?: string, limit = 50) {
+export function listRuns(project: string, status?: string, limit = 50, targetPath?: string) {
   const q = new URLSearchParams()
   if (status) q.set('status', status)
   if (limit) q.set('limit', String(limit))
+  if (targetPath) q.set('target_path', targetPath)
   const qs = q.toString()
   return api.get<{ runs: AgentRunRow[] }>(
     `/p/${encodeURIComponent(project)}/agents/runs${qs ? '?' + qs : ''}`,
@@ -28,7 +29,7 @@ export function listRuns(project: string, status?: string, limit = 50) {
 }
 
 export function getRun(project: string, runId: string) {
-  return api.get<{ run: AgentRunRow }>(
+  return api.get<{ run: AgentRunRow; commits?: CommitInfo[] }>(
     `/p/${encodeURIComponent(project)}/agents/runs/${encodeURIComponent(runId)}`,
   )
 }

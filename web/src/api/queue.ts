@@ -23,16 +23,32 @@ export interface QueueSnapshot {
   recent: QueueJob[]
   paused: boolean
   paused_until: string | null
-  pause_reason: 'rate_limit' | 'insufficient_credits' | 'manual' | null
+  pause_reason: string | null
+}
+
+export interface ListQueueJobsParams {
+  project?: string
+  state?: QueueJob['state']
+  limit?: number
 }
 
 export const listQueue = () => api.get<QueueSnapshot>('/queue')
+
+export const listQueueJobs = (params?: ListQueueJobsParams) => {
+  const q = new URLSearchParams()
+  if (params?.project) q.set('project', params.project)
+  if (params?.state) q.set('state', params.state)
+  if (params?.limit !== undefined) q.set('limit', String(params.limit))
+  const qs = q.toString()
+  return api.get<{ jobs: QueueJob[] }>(`/queue/jobs${qs ? '?' + qs : ''}`)
+}
 
 export const enqueue = (b: { project: string; artifact_path: string; agent: string }) =>
   api.post<{ id: string; position: number }>('/queue', b)
 
 export const cancelQueue = (id: string) => api.delete<void>(`/queue/${id}`)
 
-export const pauseQueue = () => api.post<void>('/queue/pause', null)
+export const pauseQueue = (reason?: string) =>
+  api.post<void>('/queue/pause', reason ? { reason } : null)
 
 export const resumeQueue = () => api.post<void>('/queue/resume', null)
