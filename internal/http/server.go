@@ -260,6 +260,10 @@ func (s *Server) buildRouter() chi.Router {
 						s.handlePreviewOpenQuestions(w, r)
 						return
 					}
+					if relPath, milestoneID, ok := parseManualMilestoneApprovePath(param); ok {
+						s.handleApproveManualMilestone(w, r, relPath, milestoneID)
+						return
+					}
 					writeJSON(w, http.StatusNotFound, apiError("not_found", "unknown sub-route"))
 				})
 				r.Patch("/artifacts/*", func(w http.ResponseWriter, r *http.Request) {

@@ -20,6 +20,7 @@ import (
 	"github.com/kaos-control/kaos-control/internal/index"
 	"github.com/kaos-control/kaos-control/internal/project"
 	"github.com/kaos-control/kaos-control/internal/release"
+	"github.com/kaos-control/kaos-control/internal/workflow"
 )
 
 // handleListReleases handles GET /api/p/:project/releases
@@ -284,6 +285,42 @@ func (s *Server) handleUpdateRelease(w http.ResponseWriter, r *http.Request) {
 		}
 		if clientUpdatedAt.Before(current.UpdatedAt) {
 			writeJSON(w, http.StatusConflict, apiError("conflict", "release was modified"))
+			return
+		}
+	}
+
+	// Manual-milestone gate (Resolved Question 2): a release cannot transition
+	// to "shipped" (or "released") while any member lineage has unchecked manual milestones.
+	if rel.Status == "shipped" || rel.Status == "released" {
+		artifacts, _, err := p.Idx.List(index.Filter{Release: current.Name, Unlimited: true})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, apiError("db_error", err.Error()))
+			return
+		}
+		seenLineage := make(map[string]bool)
+		var allPending []workflow.PendingManualMilestone
+		for _, a := range artifacts {
+			if a.Lineage == "" || seenLineage[a.Lineage] {
+				continue
+			}
+			seenLineage[a.Lineage] = true
+			ready, pending, mErr := workflow.ManualMilestonesReady(p.Idx, p.Entry.Path, a.Lineage)
+			if mErr != nil {
+				writeJSON(w, http.StatusInternalServerError, apiError("milestone_check_error", mErr.Error()))
+				return
+			}
+			if !ready {
+				allPending = append(allPending, pending...)
+			}
+		}
+		if len(allPending) > 0 {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error": map[string]any{
+					"code":    "manual_milestones_pending",
+					"message": "release cannot be marked released while manual milestones are pending: " + workflow.FormatPendingManualMilestones(allPending),
+				},
+				"pending_manual_milestones": allPending,
+			})
 			return
 		}
 	}

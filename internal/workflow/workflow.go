@@ -4,9 +4,15 @@
 package workflow
 
 import (
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
 	"github.com/kaos-control/kaos-control/internal/artifact"
 	"github.com/kaos-control/kaos-control/internal/config"
 	"github.com/kaos-control/kaos-control/internal/index"
+	"github.com/kaos-control/kaos-control/internal/sandbox"
 )
 
 // Engine is an immutable state machine for one project.
@@ -244,4 +250,99 @@ func GateReady(idx *index.Index, lineage string, required []string) (bool, []str
 		}
 	}
 	return len(missing) == 0, missing, nil
+}
+
+// PendingManualMilestone identifies one manual plan milestone that has not yet
+// been signed off by an approver in frontmatter manual_milestones_approved.
+type PendingManualMilestone struct {
+	ArtifactPath string `json:"artifact_path"`
+	MilestoneID  string `json:"milestone_id"`
+	Title        string `json:"title,omitempty"`
+}
+
+// ManualMilestonesReady scans all active plan artifacts (plan-backend,
+// plan-frontend, plan-test) in lineage, reading each file through
+// sandbox.Resolve, and returns any manual milestone (tagged [manual]/(manual)
+// or declared in frontmatter manual_milestones) that is not yet listed in
+// frontmatter manual_milestones_approved. Rejected/abandoned plans are skipped.
+func ManualMilestonesReady(idx *index.Index, projectRoot, lineage string) (bool, []PendingManualMilestone, error) {
+	if idx == nil || lineage == "" {
+		return true, nil, nil
+	}
+	rows, err := idx.ListByLineage(lineage)
+	if err != nil {
+		return false, nil, err
+	}
+
+	var pending []PendingManualMilestone
+	for _, r := range rows {
+		if r.Type != "plan-backend" && r.Type != "plan-frontend" && r.Type != "plan-test" {
+			continue
+		}
+		if r.Status == "rejected" || r.Status == "abandoned" {
+			continue
+		}
+		absPath, err := sandbox.Resolve(projectRoot, r.Path)
+		if err != nil {
+			return false, nil, fmt.Errorf("resolving %s: %w", r.Path, err)
+		}
+		raw, err := os.ReadFile(absPath)
+		if err != nil {
+			return false, nil, fmt.Errorf("reading %s: %w", r.Path, err)
+		}
+		pm := artifact.ParsePlanMilestones(raw, r.Path)
+		if pm.ParseFailed {
+			return false, nil, fmt.Errorf("parsing milestones for %s: %s", r.Path, pm.ParseError)
+		}
+
+		seenManual := make(map[string]bool, len(pm.Manual))
+		for _, m := range pm.Manual {
+			seenManual[m.ID] = true
+			if !m.Approved {
+				pending = append(pending, PendingManualMilestone{
+					ArtifactPath: r.Path,
+					MilestoneID:  m.ID,
+					Title:        m.Title,
+				})
+			}
+		}
+
+		// Also catch manual milestones declared only in frontmatter
+		// manual_milestones without a matching markdown heading.
+		parsed := artifact.Parse(raw, r.Path, time.Time{})
+		approvedSet := make(map[string]bool, len(parsed.FM.ManualMilestonesApproved))
+		for _, id := range parsed.FM.ManualMilestonesApproved {
+			if norm := strings.ToUpper(strings.TrimSpace(id)); norm != "" {
+				approvedSet[norm] = true
+			}
+		}
+		for _, id := range parsed.FM.ManualMilestones {
+			norm := strings.ToUpper(strings.TrimSpace(id))
+			if norm == "" || seenManual[norm] {
+				continue
+			}
+			seenManual[norm] = true
+			if !approvedSet[norm] {
+				pending = append(pending, PendingManualMilestone{
+					ArtifactPath: r.Path,
+					MilestoneID:  norm,
+				})
+			}
+		}
+	}
+	return len(pending) == 0, pending, nil
+}
+
+// FormatPendingManualMilestones renders a concise human-readable list of
+// pending manual milestones (e.g. "BE-14 (Deploy on sif), FE-9").
+func FormatPendingManualMilestones(pending []PendingManualMilestone) string {
+	parts := make([]string, 0, len(pending))
+	for _, p := range pending {
+		if p.Title != "" {
+			parts = append(parts, fmt.Sprintf("%s (%s)", p.MilestoneID, p.Title))
+		} else {
+			parts = append(parts, p.MilestoneID)
+		}
+	}
+	return strings.Join(parts, ", ")
 }

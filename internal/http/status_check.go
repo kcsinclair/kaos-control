@@ -9,6 +9,7 @@ import (
 	"net/http"
 
 	"github.com/kaos-control/kaos-control/internal/statuscheck"
+	"github.com/kaos-control/kaos-control/internal/workflow"
 )
 
 // handleStatusCheck handles GET /api/p/{project}/status-check
@@ -65,8 +66,18 @@ func (s *Server) handleStatusCheck(w http.ResponseWriter, r *http.Request) {
 		r := &allResults[i]
 		if p.Workflow.CanTransition(r.CurrentStatus, r.SuggestedStatus, userRoles, r.Type) {
 			r.CanAdvance = true
-			slog.Debug("status-check: artifact stale and can advance",
-				"path", r.Path, "current_status", r.CurrentStatus, "suggested_status", r.SuggestedStatus)
+			if r.Type == "requirement" && r.SuggestedStatus == "done" {
+				if ready, pending, err := workflow.ManualMilestonesReady(p.Idx, p.Entry.Path, r.Lineage); err != nil {
+					r.CanAdvance = false
+					r.BlockedReason = fmt.Sprintf("unable to verify manual milestones: %s", err.Error())
+				} else if !ready {
+					r.CanAdvance = false
+					r.BlockedReason = "pending manual milestones: " + workflow.FormatPendingManualMilestones(pending)
+				}
+			}
+			slog.Debug("status-check: artifact stale evaluated",
+				"path", r.Path, "current_status", r.CurrentStatus, "suggested_status", r.SuggestedStatus,
+				"can_advance", r.CanAdvance, "blocked_reason", r.BlockedReason)
 		} else {
 			r.CanAdvance = false
 			r.BlockedReason = fmt.Sprintf("requires role with permission to transition %q → %q",
@@ -200,6 +211,25 @@ func (s *Server) handleStatusCheckAdvance(w http.ResponseWriter, r *http.Request
 				Reason:  reason,
 			})
 			continue
+		}
+
+		// Check manual-milestone gate before advancing a requirement to done.
+		if row.Type == "requirement" && suggested == "done" {
+			if ready, pending, err := workflow.ManualMilestonesReady(p.Idx, p.Entry.Path, row.Lineage); err != nil {
+				results = append(results, advanceResult{
+					Path:    relPath,
+					Outcome: "error",
+					Reason:  fmt.Sprintf("unable to verify manual milestones: %s", err.Error()),
+				})
+				continue
+			} else if !ready {
+				results = append(results, advanceResult{
+					Path:    relPath,
+					Outcome: "error",
+					Reason:  "pending manual milestones: " + workflow.FormatPendingManualMilestones(pending),
+				})
+				continue
+			}
 		}
 
 		// Apply the transition.

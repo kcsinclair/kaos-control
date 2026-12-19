@@ -142,6 +142,25 @@ func (s *Server) handleTransitionArtifact(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	// Manual-milestone gate: a requirement cannot be marked done while any
+	// child plan still has unchecked manual milestones. Enforced for all roles
+	// (including approver and product-owner) so sign-off is explicit on disk.
+	if row.Type == "requirement" && req.To == "done" {
+		if ok, pending, err := workflow.ManualMilestonesReady(p.Idx, p.Entry.Path, row.FM.Lineage); err != nil {
+			writeJSON(w, http.StatusInternalServerError, apiError("milestone_check_error", err.Error()))
+			return
+		} else if !ok {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error": map[string]any{
+					"code":    "manual_milestones_pending",
+					"message": "pending manual milestones must be signed off by an approver: " + workflow.FormatPendingManualMilestones(pending),
+				},
+				"pending_manual_milestones": pending,
+			})
+			return
+		}
+	}
+
 	if err := applyTransition(p, row, relPath, req.To, user.Email, req.Comment); err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError("transition_error", err.Error()))
 		return
