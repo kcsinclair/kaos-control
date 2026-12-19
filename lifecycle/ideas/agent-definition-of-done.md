@@ -1,7 +1,7 @@
 ---
 title: Definition of done for agent runs
 type: idea
-status: planning
+status: approved
 lineage: agent-definition-of-done
 created: "2026-12-16T08:30:00+10:00"
 priority: high
