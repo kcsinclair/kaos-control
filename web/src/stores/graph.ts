@@ -3,6 +3,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import * as graphApi from '@/api/graph'
+import { resolveEdgeTargets } from '@/lib/resolveEdges'
 import type { GraphNode, GraphEdge, GraphFilter } from '@/types/api'
 import { TERMINAL_STATUSES } from '@/types/api'
 import { LAYOUT_CONFIGS } from '@/components/map/layoutConfigs'
@@ -196,7 +197,7 @@ export const useGraphStore = defineStore('graph', () => {
     try {
       const data = await graphApi.getGraph(project, withReleases)
       rawNodes.value = data.nodes ?? []
-      rawEdges.value = data.edges ?? []
+      rawEdges.value = resolveEdgeTargets(data.edges ?? [], rawNodes.value)
       if (withReleases) releaseDataFetched.value = true
     } catch (e: unknown) {
       error.value = e instanceof Error ? e.message : 'Failed to load graph'
@@ -269,6 +270,7 @@ export const useGraphStore = defineStore('graph', () => {
   return {
     rawNodes,
     rawEdges,
+    currentProject,
     loading,
     error,
     filter,

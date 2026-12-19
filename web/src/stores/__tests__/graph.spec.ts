@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { useGraphStore } from '../graph'
+import * as graphApi from '@/api/graph'
 import type { GraphNode } from '@/types/api'
 
 // Frontend plan: lifecycle/frontend-plans/architectural-artefacts-4-fe.md — Milestone 2
@@ -51,5 +52,53 @@ describe('graph store — architecture-zone nodes with empty lineage', () => {
     ]
     // No lineages selected — both nodes render (empty filter = no restriction).
     expect(store.filteredNodes.length).toBe(2)
+  })
+
+  it('resolves cross-type wiki edge targets when fetchGraph loads nodes and edges', async () => {
+    const spy = vi.spyOn(graphApi, 'getGraph').mockResolvedValue({
+      nodes: [
+        makeNode({
+          id: 'lifecycle/test-plans/mcp-interface-5-test.md',
+          title: 'MCP Test Plan',
+          type: 'plan-test',
+          status: 'in-development',
+          stage: 'test-plans',
+          lineage: 'mcp-interface',
+          slug: 'mcp-interface',
+          index: 5,
+        }),
+        makeNode({
+          id: 'lifecycle/architecture/decisions/adr-0003-pure-go-sqlite-index.md',
+          title: 'Pure-Go SQLite Index',
+          type: 'adr',
+          status: 'approved',
+          stage: 'architecture',
+          lineage: '',
+          slug: 'adr-0003-pure-go-sqlite-index',
+          index: 0,
+        }),
+      ],
+      edges: [
+        {
+          source: 'lifecycle/test-plans/mcp-interface-5-test.md',
+          target: 'lifecycle/test-plans/adr-0003-pure-go-sqlite-index.md',
+          kind: 'wiki',
+        },
+      ],
+    })
+
+    const store = useGraphStore()
+    await store.fetchGraph('kaos-control')
+    spy.mockRestore()
+
+    expect(store.currentProject).toBe('kaos-control')
+    expect(store.rawEdges).toEqual([
+      {
+        source: 'lifecycle/test-plans/mcp-interface-5-test.md',
+        target: 'lifecycle/architecture/decisions/adr-0003-pure-go-sqlite-index.md',
+        kind: 'wiki',
+      },
+    ])
+    expect(store.filteredEdges).toEqual(store.rawEdges)
   })
 })

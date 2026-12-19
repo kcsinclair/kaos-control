@@ -171,4 +171,76 @@ describe('FrontmatterPanel — architecture-zone artefacts', () => {
     expect(link.exists()).toBe(true)
     expect(link.text()).toBe('lifecycle/architecture/architectures/microservices.md')
   })
+
+  it('resolves outbound wiki links to each target artifact’s actual type/path instead of the current folder', () => {
+    const artifact = makeArtifact({ type: 'plan-test', lineage: 'mcp-interface' })
+    artifact.path = 'lifecycle/test-plans/mcp-interface-5-test.md'
+    artifact.stage = 'test-plans'
+
+    const wrapper = shallowMount(FrontmatterPanel, {
+      props: {
+        artifact,
+        project: 'kaos-control',
+        edges: [
+          {
+            source: 'lifecycle/test-plans/mcp-interface-5-test.md',
+            target: 'lifecycle/test-plans/adr-0003-pure-go-sqlite-index.md',
+            kind: 'wiki',
+          },
+          {
+            source: 'lifecycle/test-plans/mcp-interface-5-test.md',
+            target: 'lifecycle/test-plans/mcp-interface-2.md',
+            kind: 'wiki',
+          },
+        ],
+        nodes: [
+          {
+            id: 'lifecycle/test-plans/mcp-interface-5-test.md',
+            title: 'MCP Test Plan',
+            type: 'plan-test',
+            status: 'done',
+            stage: 'test-plans',
+            lineage: 'mcp-interface',
+            slug: 'mcp-interface',
+            index: 5,
+          },
+          {
+            id: 'lifecycle/architecture/decisions/adr-0003-pure-go-sqlite-index.md',
+            title: 'Pure-Go SQLite Index',
+            type: 'adr',
+            status: 'approved',
+            stage: 'architecture',
+            lineage: '',
+            slug: 'adr-0003-pure-go-sqlite-index',
+            index: 0,
+          },
+          {
+            id: 'lifecycle/requirements/mcp-interface-2.md',
+            title: 'MCP Interface Requirements',
+            type: 'requirement',
+            status: 'done',
+            stage: 'requirements',
+            lineage: 'mcp-interface',
+            slug: 'mcp-interface',
+            index: 2,
+          },
+        ],
+      },
+      global: { stubs: { RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' } } },
+    })
+
+    const links = wrapper.findAll('.rel-path-link')
+    expect(links).toHaveLength(2)
+    expect(links[0].text()).toBe('lifecycle/architecture/decisions/adr-0003-pure-go-sqlite-index.md')
+    expect(links[0].attributes('href')).toBe(
+      '/p/kaos-control/artifacts/lifecycle/architecture/decisions/adr-0003-pure-go-sqlite-index.md',
+    )
+    expect(links[0].attributes('aria-label')).toBe(
+      'LINKS TO lifecycle/architecture/decisions/adr-0003-pure-go-sqlite-index.md',
+    )
+    expect(links[1].text()).toBe('lifecycle/requirements/mcp-interface-2.md')
+    expect(links[1].attributes('href')).toBe(
+      '/p/kaos-control/artifacts/lifecycle/requirements/mcp-interface-2.md',
+    )
+  })
 })

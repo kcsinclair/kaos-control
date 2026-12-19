@@ -12,6 +12,7 @@ import RunAgentDialog from '@/components/agent/RunAgentDialog.vue'
 import ArtifactRunHistory from './ArtifactRunHistory.vue'
 import RunDetailModal from '@/components/agent/RunDetailModal.vue'
 import { useGraphTheme, edgeLabel } from '@/components/map/graphConstants'
+import { resolveEdgeTargets } from '@/lib/resolveEdges'
 import StatusCheckPanel from './StatusCheckPanel.vue'
 import type { GraphNode, ArtifactDetail, GraphEdge } from '@/types/api'
 
@@ -21,6 +22,7 @@ const props = defineProps<{
   node: GraphNode | null
   project: string
   edges: GraphEdge[]
+  nodes?: GraphNode[]
 }>()
 
 const emit = defineEmits<{
@@ -78,11 +80,14 @@ function onRunStarted() {
 }
 
 // Edges for the current node
+const resolvedEdges = computed(() =>
+  resolveEdgeTargets(props.edges, props.nodes ?? graphStore.rawNodes ?? [])
+)
 const inbound = computed(() =>
-  props.edges.filter((e) => e.target === props.node?.id)
+  resolvedEdges.value.filter((e) => e.target === props.node?.id)
 )
 const outbound = computed(() =>
-  props.edges.filter((e) => e.source === props.node?.id)
+  resolvedEdges.value.filter((e) => e.source === props.node?.id)
 )
 
 watch(

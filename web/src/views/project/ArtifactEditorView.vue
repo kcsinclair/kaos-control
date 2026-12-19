@@ -296,9 +296,17 @@ watch(artifactPath, () => {
   showPostResolutionPrompt.value = false
   void load()
 }, { immediate: false })
+watch(project, (nextProject) => {
+  if (nextProject && graphStore.currentProject !== nextProject) {
+    void graphStore.fetchGraph(nextProject)
+  }
+})
 onMounted(async () => {
   await load()
-  if (graphStore.rawEdges.length === 0) {
+  if (
+    graphStore.rawEdges.length === 0 ||
+    (graphStore.currentProject && graphStore.currentProject !== project.value)
+  ) {
     void graphStore.fetchGraph(project.value)
   }
   // Ensure queue and agents are initialised so QueueWorkButton has data.
@@ -409,6 +417,7 @@ onMounted(async () => {
         :project="project"
         :target-path="artifactPath"
         :edges="graphStore.rawEdges"
+        :nodes="graphStore.rawNodes"
         :readonly="!!conflictLock"
         @transitioned="(s) => { if (artifact) artifact = { ...artifact, status: s }; store.invalidate(artifactPath) }"
         @priority-changed="store.invalidate(artifactPath)"

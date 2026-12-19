@@ -4,6 +4,7 @@
 import { ref, computed, onMounted, defineAsyncComponent } from 'vue'
 import { useWebSocket } from '@/composables/useWebSocket'
 import * as releasesApi from '@/api/releases'
+import { resolveEdgeTargets } from '@/lib/resolveEdges'
 import type { GraphNode, GraphEdge, GraphData } from '@/types/api'
 import ForceGraph3D from '@/components/map/ForceGraph3D.vue'
 
@@ -81,7 +82,11 @@ async function load() {
   loading.value = true
   error.value = null
   try {
-    rawData.value = await releasesApi.getRoadmapGraph(props.project)
+    const data = await releasesApi.getRoadmapGraph(props.project)
+    rawData.value = {
+      nodes: data.nodes,
+      edges: resolveEdgeTargets(data.edges, data.nodes),
+    }
   } catch (e: unknown) {
     error.value = e instanceof Error ? e.message : 'Failed to load roadmap graph.'
   } finally {

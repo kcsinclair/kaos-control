@@ -3,8 +3,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import type { ArtifactDetail, GraphEdge } from '@/types/api'
+import type { ArtifactDetail, GraphEdge, GraphNode } from '@/types/api'
 import { edgeLabel } from '@/components/map/graphConstants'
+import { resolveEdgeTargets } from '@/lib/resolveEdges'
 import { formatShortDate, formatFullDateTime } from '@/composables/useFormatDate'
 import { isArchitecturePath } from '@/utils/architecturePath'
 import { useQueueStore } from '@/stores/queue'
@@ -21,6 +22,7 @@ const props = defineProps<{
   project?: string
   targetPath?: string
   edges?: GraphEdge[]
+  nodes?: GraphNode[]
   readonly?: boolean
 }>()
 
@@ -52,11 +54,15 @@ const emit = defineEmits<{
 
 const isRiceType = computed(() => props.artifact.type === 'idea' || props.artifact.type === 'defect')
 
+const resolvedEdges = computed(() =>
+  resolveEdgeTargets(props.edges ?? [], props.nodes ?? [])
+)
+
 const inbound = computed(() =>
-  (props.edges ?? []).filter((e) => e.target === props.artifact.path)
+  resolvedEdges.value.filter((e) => e.target === props.artifact.path)
 )
 const outbound = computed(() =>
-  (props.edges ?? []).filter((e) => e.source === props.artifact.path)
+  resolvedEdges.value.filter((e) => e.source === props.artifact.path)
 )
 
 const selectedRunId = ref<string | null>(null)
