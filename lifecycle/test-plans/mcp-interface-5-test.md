@@ -1,7 +1,7 @@
 ---
 title: Model Context Protocol (MCP) Interface for kaos-control — Test Plan
 type: plan-test
-status: approved
+status: in-development
 lineage: mcp-interface
 parent: lifecycle/requirements/mcp-interface-2.md
 created: "2026-12-19T02:55:47Z"
