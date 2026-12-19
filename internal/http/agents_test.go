@@ -7,15 +7,22 @@ package http
 // claude-env agent, and that the auth_token never appears in the JSON body.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/go-chi/chi/v5"
+	gogit "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/kaos-control/kaos-control/internal/agent"
 	"github.com/kaos-control/kaos-control/internal/config"
+	kgit "github.com/kaos-control/kaos-control/internal/git"
 	"github.com/kaos-control/kaos-control/internal/hub"
 	"github.com/kaos-control/kaos-control/internal/index"
 	"github.com/kaos-control/kaos-control/internal/lock"
@@ -407,4 +414,224 @@ func TestHandleListAgents_UnconfiguredProvider(t *testing.T) {
 	if got.ReadyCount != 0 {
 		t.Errorf("expected ready_count: 0, got %d", got.ReadyCount)
 	}
+}
+
+func withChiRunID(r *http.Request, runID string) *http.Request {
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("run_id", runID)
+	return r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rctx))
+}
+
+func TestHandleListAgentRuns_CombinedFiltersAndNonNilEmpty(t *testing.T) {
+	ag := config.AgentConfig{
+		Name:   "analyst-agent",
+		Roles:  []string{"analyst"},
+		Driver: "shell-stub",
+	}
+	p, cleanup := newTestProjectWithClaudeEnvAgent(t, ag)
+	defer cleanup()
+
+	s := &Server{}
+
+	// Empty list must encode as [] rather than null.
+	req := withProjectAndUser(httptest.NewRequest(http.MethodGet, "/api/p/test/agents/runs", nil), p, "po@test")
+	w := httptest.NewRecorder()
+	s.handleListAgentRuns(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), `"runs":null`) {
+		t.Fatalf("expected non-nil empty runs array, got %s", w.Body.String())
+	}
+
+	// Insert runs with different statuses and target paths.
+	now := time.Now()
+	seed := []*index.AgentRunRow{
+		{RunID: "r1", AgentName: "analyst-agent", Role: "analyst", TargetPath: "lifecycle/ideas/a.md", StartedAt: now.Add(-3 * time.Minute), Status: "done"},
+		{RunID: "r2", AgentName: "analyst-agent", Role: "analyst", TargetPath: "lifecycle/ideas/a.md", StartedAt: now.Add(-2 * time.Minute), Status: "failed"},
+		{RunID: "r3", AgentName: "analyst-agent", Role: "analyst", TargetPath: "lifecycle/ideas/a.md", StartedAt: now.Add(-1 * time.Minute), Status: "done"},
+		{RunID: "r4", AgentName: "analyst-agent", Role: "analyst", TargetPath: "lifecycle/ideas/b.md", StartedAt: now, Status: "done"},
+	}
+	for _, r := range seed {
+		if err := p.Idx.InsertAgentRun(r); err != nil {
+			t.Fatalf("InsertAgentRun %s: %v", r.RunID, err)
+		}
+	}
+
+	// Combine status=done + target_path=lifecycle/ideas/a.md + limit=1 -> only r3.
+	req = withProjectAndUser(httptest.NewRequest(http.MethodGet, "/api/p/test/agents/runs?status=done&target_path=lifecycle/ideas/a.md&limit=1", nil), p, "po@test")
+	w = httptest.NewRecorder()
+	s.handleListAgentRuns(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Runs []*index.AgentRunRow `json:"runs"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Runs) != 1 || resp.Runs[0].RunID != "r3" {
+		t.Fatalf("expected [r3], got %+v", resp.Runs)
+	}
+}
+
+func TestHandleGetAgentRun_IncludesCommits(t *testing.T) {
+	ag := config.AgentConfig{
+		Name:   "dev-agent",
+		Roles:  []string{"backend-developer"},
+		Driver: "shell-stub",
+		GitIdentity: config.GitIdentity{
+			Name:  "Dev Agent",
+			Email: "dev-agent@test.local",
+		},
+	}
+	p, cleanup := newTestProjectWithClaudeEnvAgent(t, ag)
+	defer cleanup()
+
+	// Initialize a real git repo in p.Entry.Path.
+	gr, err := gogit.PlainInit(p.Entry.Path, false)
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+	wt, err := gr.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Truncate(time.Second).Add(-5 * time.Minute)
+	makeCommit := func(file, msg, email string, when time.Time) {
+		if err := os.WriteFile(filepath.Join(p.Entry.Path, file), []byte(msg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := wt.Add(file); err != nil {
+			t.Fatal(err)
+		}
+		sig := &object.Signature{Name: "Author", Email: email, When: when}
+		if _, err := wt.Commit(msg, &gogit.CommitOptions{Author: sig, Committer: sig}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeCommit("outside.txt", "before run", "dev-agent@test.local", base.Add(-2*time.Minute))
+	makeCommit("inside.txt", "agent(dev-agent): work", "dev-agent@test.local", base.Add(30*time.Second))
+	makeCommit("other.txt", "other author", "someone-else@test.local", base.Add(40*time.Second))
+
+	repo, err := kgit.Open(p.Entry.Path)
+	if err != nil {
+		t.Fatalf("kgit.Open: %v", err)
+	}
+	p.Git = repo
+
+	finished := base.Add(1 * time.Minute)
+	runRow := &index.AgentRunRow{
+		RunID:      "run1234567890abc",
+		AgentName:  "dev-agent",
+		Role:       "backend-developer",
+		TargetPath: "lifecycle/backend-plans/x.md",
+		StartedAt:  base,
+		FinishedAt: &finished,
+		Status:     "done",
+	}
+	if err := p.Idx.InsertAgentRun(runRow); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Idx.UpdateAgentRun(runRow); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Server{}
+	req := withChiRunID(withProjectAndUser(httptest.NewRequest(http.MethodGet, "/", nil), p, "po@test"), runRow.RunID)
+	w := httptest.NewRecorder()
+	s.handleGetAgentRun(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Run     *index.AgentRunRow `json:"run"`
+		Commits []*kgit.CommitInfo `json:"commits"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.Run == nil || resp.Run.RunID != runRow.RunID {
+		t.Fatalf("unexpected run: %+v", resp.Run)
+	}
+	if len(resp.Commits) != 1 || resp.Commits[0].Message != "agent(dev-agent): work" {
+		t.Fatalf("expected 1 matching commit, got %+v", resp.Commits)
+	}
+
+	// Non-git project still returns empty [] commits.
+	p.Git = nil
+	w2 := httptest.NewRecorder()
+	s.handleGetAgentRun(w2, req)
+	if w2.Code != http.StatusOK || !strings.Contains(w2.Body.String(), `"commits":[]`) {
+		t.Errorf("non-git commits: status=%d body=%s", w2.Code, w2.Body.String())
+	}
+}
+
+func TestHandleKillAgentRun_RoleEnforcementAndNotFound(t *testing.T) {
+	ag := config.AgentConfig{
+		Name:         "dev-agent",
+		Roles:        []string{"backend-developer"},
+		Driver:       "shell-stub",
+		ShellCommand: "exec sleep 30",
+		PromptTemplates: map[string]string{
+			"backend-developer": "work on {target_path}",
+		},
+	}
+	p, cleanup := newTestProjectWithClaudeEnvAgent(t, ag)
+	defer cleanup()
+	p.Cfg.Roles = []string{"product-owner", "backend-developer", "qa"}
+	p.Cfg.Users = []config.UserBinding{
+		{Email: "po@test", Roles: []string{"product-owner"}},
+		{Email: "dev@test", Roles: []string{"backend-developer"}},
+		{Email: "qa@test", Roles: []string{"qa"}},
+	}
+
+	s := &Server{}
+
+	// Unknown run -> 404.
+	req404 := withChiRunID(withProjectAndUser(httptest.NewRequest(http.MethodPost, "/", nil), p, "po@test"), "doesnotexist")
+	w404 := httptest.NewRecorder()
+	s.handleKillAgentRun(w404, req404)
+	if w404.Code != http.StatusNotFound {
+		t.Fatalf("unknown run: expected 404, got %d body=%s", w404.Code, w404.Body.String())
+	}
+
+	// Start a real stub run.
+	runID, err := p.Agents.StartRun(context.Background(), "dev-agent", "lifecycle/backend-plans/x.md", "backend-developer", nil)
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	// QA user lacks product-owner and backend-developer -> 403 with required roles.
+	req403 := withChiRunID(withProjectAndUser(httptest.NewRequest(http.MethodPost, "/", nil), p, "qa@test"), runID)
+	w403 := httptest.NewRecorder()
+	s.handleKillAgentRun(w403, req403)
+	if w403.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized kill: expected 403, got %d body=%s", w403.Code, w403.Body.String())
+	}
+	if !strings.Contains(w403.Body.String(), "role required: product-owner,backend-developer") {
+		t.Errorf("expected required roles in 403 body, got %s", w403.Body.String())
+	}
+
+	// Authorized backend-developer -> 200 and run transitions to killed.
+	req200 := withChiRunID(withProjectAndUser(httptest.NewRequest(http.MethodPost, "/", nil), p, "dev@test"), runID)
+	w200 := httptest.NewRecorder()
+	s.handleKillAgentRun(w200, req200)
+	if w200.Code != http.StatusOK {
+		t.Fatalf("authorized kill: expected 200, got %d body=%s", w200.Code, w200.Body.String())
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		row, _ := p.Agents.GetRun(runID)
+		if row != nil && row.Status != "running" {
+			if row.Status != "killed" {
+				t.Fatalf("expected status killed, got %q", row.Status)
+			}
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("killed run did not reach terminal status within 5s")
 }

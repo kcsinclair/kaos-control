@@ -497,8 +497,9 @@ func (p *cliProcess) Kill() error {
 // ----- active run record -----
 
 type activeRun struct {
-	proc   Process
-	cancel context.CancelFunc
+	proc       Process
+	cancel     context.CancelFunc
+	userKilled bool
 }
 
 // ----- Manager -----
@@ -1447,7 +1448,8 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 	}
 
 	m.mu.Lock()
-	_, wasActive := m.active[run.RunID]
+	ar, wasActive := m.active[run.RunID]
+	userKilled := wasActive && ar.userKilled
 	delete(m.active, run.RunID)
 	m.mu.Unlock()
 
@@ -1457,11 +1459,14 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 	// Release semaphore.
 	<-m.sem
 
-	// Determine exit status. Timeouts are distinct from user-initiated kills.
+	// Determine exit status. User kills take precedence (even if a process
+	// caught SIGTERM and exited 0); timeouts are distinct from user kills.
 	exitCode := 0
 	status := "done"
 	failureReason := ""
-	if waitErr != nil {
+	if userKilled {
+		status = "killed"
+	} else if waitErr != nil {
 		status = "failed"
 		if wasActive {
 			switch {
@@ -2083,16 +2088,28 @@ func (m *Manager) killAndFail(
 	}
 }
 
-// Kill sends SIGTERM to the running agent with the given run_id.
+// Kill signals graceful termination (SIGTERM → 2s grace → SIGKILL) to the
+// running agent with the given run_id and marks the run as user-killed.
 func (m *Manager) Kill(runID string) error {
 	m.mu.Lock()
 	ar, ok := m.active[runID]
+	if ok {
+		ar.userKilled = true
+	}
 	m.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("run %q is not active", runID)
 	}
-	ar.cancel() // cancels the process context → SIGKILL via CommandContext
-	return ar.proc.Kill()
+	// For CLI processes, invoke m.killer.Kill (SIGTERM → 2s grace → SIGKILL)
+	// without immediately cancelling runCtx, which would race exec.CommandContext
+	// straight into SIGKILL before SIGTERM has a chance to run.
+	// For non-CLI processes (e.g. HTTP streaming drivers or stub/test processes
+	// driven by context cancellation), cancel runCtx as well.
+	if unwrapCLIProcess(ar.proc) == nil {
+		ar.cancel()
+	}
+	m.killer.Kill(ar.proc)
+	return nil
 }
 
 // GetRun returns the run record from the index.
@@ -2108,6 +2125,12 @@ func (m *Manager) ListRuns(status string, limit int) ([]*index.AgentRunRow, erro
 // ListRunsByTargetPath returns run records for a given target path, newest first.
 func (m *Manager) ListRunsByTargetPath(targetPath string) ([]*index.AgentRunRow, error) {
 	return m.idx.ListAgentRunsByTargetPath(targetPath)
+}
+
+// ListRunsFiltered returns run records matching the optional status, targetPath,
+// and limit filters, newest first.
+func (m *Manager) ListRunsFiltered(status, targetPath string, limit int) ([]*index.AgentRunRow, error) {
+	return m.idx.ListAgentRunsFiltered(status, targetPath, limit)
 }
 
 func (m *Manager) getProc(runID string) Process {

@@ -251,7 +251,7 @@ func (d *Dispatcher) Pause(reason string) {
 	d.pausedUntil = time.Time{} // clear any auto-resume time
 	d.mu.Unlock()
 	_ = d.store.SetPauseState(true, time.Time{}, reason)
-	d.broadcast("queue.paused", map[string]any{"reason": reason, "manual": true})
+	d.broadcast("queue.paused", map[string]any{"reason": reason, "pause_reason": reason, "manual": true})
 }
 
 // Resume clears both manual and rate-limit pause states.
@@ -952,6 +952,11 @@ func (d *Dispatcher) GetByID(id string) (*Job, error) { return d.store.GetByID(i
 // FindActiveByPath returns the active pending/running job for a project+path.
 func (d *Dispatcher) FindActiveByPath(project, path string) (*Job, error) {
 	return d.store.FindActiveByPath(project, path)
+}
+
+// ListJobs returns jobs matching the optional project, state, and limit filters.
+func (d *Dispatcher) ListJobs(project string, state JobState, limit int) ([]*Job, error) {
+	return d.store.ListJobs(project, state, limit)
 }
 
 // Cancel cancels a pending job (returns ErrCannotCancelRunning for running

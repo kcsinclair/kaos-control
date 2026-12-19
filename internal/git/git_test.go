@@ -229,3 +229,71 @@ func TestRepo_RecoversAfterRepackAndGC(t *testing.T) {
 		t.Errorf("expected at least 2 commits since beforeCommit, got %d", len(recent))
 	}
 }
+
+func commitWithAuthorAt(t *testing.T, gr *gogit.Repository, dir, name, authorName, authorEmail string, when time.Time) {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(name), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wt, err := gr.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wt.Add(name); err != nil {
+		t.Fatal(err)
+	}
+	sig := &object.Signature{Name: authorName, Email: authorEmail, When: when}
+	if _, err := wt.Commit("commit "+name, &gogit.CommitOptions{Author: sig, Committer: sig}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommitsBetween_WindowAndAuthorFilter(t *testing.T) {
+	repo, gr, dir := newTestRepo(t)
+
+	// Empty repo returns empty slice, no error.
+	empty, err := repo.CommitsBetween(time.Now().Add(-time.Hour), time.Now(), "")
+	if err != nil {
+		t.Fatalf("CommitsBetween on empty repo: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("expected 0 commits on empty repo, got %d", len(empty))
+	}
+
+	base := time.Now().Truncate(time.Second).Add(-10 * time.Minute)
+	commitWithAuthorAt(t, gr, dir, "before.txt", "Agent A", "agent-a@example.com", base.Add(-2*time.Minute))
+	commitWithAuthorAt(t, gr, dir, "in1.txt", "Agent A", "Agent-A@Example.com", base.Add(1*time.Minute))
+	commitWithAuthorAt(t, gr, dir, "in2.txt", "Agent B", "agent-b@example.com", base.Add(2*time.Minute))
+	commitWithAuthorAt(t, gr, dir, "after.txt", "Agent A", "agent-a@example.com", base.Add(5*time.Minute))
+
+	// Unfiltered window [base, base+3m] should match in2 and in1 (newest first).
+	got, err := repo.CommitsBetween(base, base.Add(3*time.Minute), "")
+	if err != nil {
+		t.Fatalf("CommitsBetween: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 commits in window, got %d: %+v", len(got), got)
+	}
+	if got[0].Message != "commit in2.txt" || got[1].Message != "commit in1.txt" {
+		t.Errorf("unexpected commits: %+v", got)
+	}
+
+	// Case-insensitive author email filter should match only in1.
+	filtered, err := repo.CommitsBetween(base, base.Add(3*time.Minute), "agent-a@example.com")
+	if err != nil {
+		t.Fatalf("CommitsBetween filtered: %v", err)
+	}
+	if len(filtered) != 1 || filtered[0].Message != "commit in1.txt" {
+		t.Fatalf("expected only commit in1.txt, got %+v", filtered)
+	}
+
+	// Boundary tolerance (±1s) matches commits 1s outside exact bounds.
+	boundary, err := repo.CommitsBetween(base.Add(1*time.Minute+time.Second), base.Add(1*time.Minute+time.Second), "agent-a@example.com")
+	if err != nil {
+		t.Fatalf("CommitsBetween boundary: %v", err)
+	}
+	if len(boundary) != 1 || boundary[0].Message != "commit in1.txt" {
+		t.Fatalf("expected boundary tolerance to include in1.txt, got %+v", boundary)
+	}
+}

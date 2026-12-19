@@ -186,6 +186,7 @@ func (s *Server) buildRouter() chi.Router {
 			// Queue management (app-level, not project-scoped)
 			r.Post("/queue", s.handleEnqueue)
 			r.Get("/queue", s.handleListQueue)
+			r.Get("/queue/jobs", s.handleListQueueJobs)
 			r.Delete("/queue/{id}", s.handleCancelQueue)
 			r.Post("/queue/pause", s.handlePauseQueue)
 			r.Post("/queue/resume", s.handleResumeQueue)

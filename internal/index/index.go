@@ -1440,11 +1440,39 @@ func (idx *Index) ListAgentRuns(status string, limit int) ([]*AgentRunRow, error
 
 // ListAgentRunsByTargetPath returns all runs whose target_path matches the given path, newest first.
 func (idx *Index) ListAgentRunsByTargetPath(targetPath string) ([]*AgentRunRow, error) {
-	rows, err := idx.db.Query(
-		`SELECT run_id, agent_name, role, target_path, started_at, finished_at, status, exit_code, stderr_tail, artifacts_produced_json, COALESCE(denied_tool_calls_json, '[]'),
+	return idx.ListAgentRunsFiltered("", targetPath, 0)
+}
+
+// ListAgentRunsFiltered returns runs matching the optional status, targetPath,
+// and limit filters, newest first. When limit <= 0 all matching runs are
+// returned. The returned slice is always non-nil.
+func (idx *Index) ListAgentRunsFiltered(status, targetPath string, limit int) ([]*AgentRunRow, error) {
+	var where []string
+	var args []any
+	if status != "" {
+		where = append(where, "status = ?")
+		args = append(args, status)
+	}
+	if targetPath != "" {
+		where = append(where, "target_path = ?")
+		args = append(args, targetPath)
+	}
+
+	var q strings.Builder
+	q.WriteString(`SELECT run_id, agent_name, role, target_path, started_at, finished_at, status, exit_code, stderr_tail, artifacts_produced_json, COALESCE(denied_tool_calls_json, '[]'),
 		        model, total_cost_usd, duration_api_ms, num_turns, input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens, ttft_ms, COALESCE(metrics_available, 0), failure_reason, remediation_json, error_details_json, driver, provider
-		 FROM agent_runs WHERE target_path = ? ORDER BY started_at DESC`, targetPath,
-	)
+		 FROM agent_runs`)
+	if len(where) > 0 {
+		q.WriteString(" WHERE ")
+		q.WriteString(strings.Join(where, " AND "))
+	}
+	q.WriteString(" ORDER BY started_at DESC")
+	if limit > 0 {
+		q.WriteString(" LIMIT ?")
+		args = append(args, limit)
+	}
+
+	rows, err := idx.db.Query(q.String(), args...)
 	if err != nil {
 		return nil, err
 	}

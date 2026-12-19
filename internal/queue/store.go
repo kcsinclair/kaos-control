@@ -300,6 +300,61 @@ func (s *Store) ListRecent(n int) ([]*Job, error) {
 	return scanJobs(rows)
 }
 
+// ListJobs returns jobs matching the optional project, state, and limit
+// filters. Active jobs are ordered first (running, then pending by position
+// ASC), followed by terminal jobs ordered by COALESCE(finished_at, enqueued_at)
+// DESC. When limit > 0, at most limit rows are returned.
+func (s *Store) ListJobs(project string, state JobState, limit int) ([]*Job, error) {
+	var where []string
+	var args []any
+	if project != "" {
+		where = append(where, "project = ?")
+		args = append(args, project)
+	}
+	if state != "" {
+		where = append(where, "state = ?")
+		args = append(args, string(state))
+	}
+
+	var query strings.Builder
+	query.WriteString(`
+		SELECT id, project, artifact_path, agent_name, state, COALESCE(reason,''),
+		       attempts, enqueued_at, started_at, finished_at, position, enqueued_by
+		FROM jobs`)
+	if len(where) > 0 {
+		query.WriteString(" WHERE ")
+		query.WriteString(strings.Join(where, " AND "))
+	}
+	query.WriteString(`
+		ORDER BY
+		  CASE state
+		    WHEN 'running' THEN 0
+		    WHEN 'pending' THEN 1
+		    ELSE 2
+		  END ASC,
+		  CASE WHEN state IN ('running', 'pending') THEN position ELSE 0 END ASC,
+		  CASE WHEN state NOT IN ('running', 'pending') THEN COALESCE(finished_at, enqueued_at) ELSE 0 END DESC,
+		  position DESC`)
+	if limit > 0 {
+		query.WriteString(" LIMIT ?")
+		args = append(args, limit)
+	}
+
+	rows, err := s.db.Query(query.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("queue: list jobs: %w", err)
+	}
+	defer rows.Close()
+	jobs, err := scanJobs(rows)
+	if err != nil {
+		return nil, err
+	}
+	if jobs == nil {
+		return []*Job{}, nil
+	}
+	return jobs, nil
+}
+
 // GetByID returns a single job by its ID.
 func (s *Store) GetByID(id string) (*Job, error) {
 	row := s.db.QueryRow(`

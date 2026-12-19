@@ -30,6 +30,16 @@ var terminalStates = map[JobState]bool{
 // isTerminal reports whether s is a terminal state.
 func isTerminal(s JobState) bool { return terminalStates[s] }
 
+// IsValidState reports whether s is one of the six known JobState values.
+func IsValidState(s JobState) bool {
+	switch s {
+	case StatePending, StateRunning, StateCompleted, StateFailed, StateSkipped, StateCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
 // Job is one unit of work in the queue.
 type Job struct {
 	ID           string    `json:"id"`

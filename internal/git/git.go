@@ -324,6 +324,63 @@ func (repo *Repo) CommitsSince(since time.Time) ([]*CommitInfo, error) {
 	return out, nil
 }
 
+// CommitsBetween returns commits reachable from HEAD whose author timestamp
+// falls within [since, until] (with a 1-second boundary tolerance on each end
+// for filesystem/commit clock rounding), newest first. When authorEmail is
+// non-empty, only commits whose author email matches case-insensitively are
+// returned.
+func (repo *Repo) CommitsBetween(since, until time.Time, authorEmail string) ([]*CommitInfo, error) {
+	sinceBound := since.Add(-time.Second)
+	untilBound := until.Add(time.Second)
+	out := make([]*CommitInfo, 0)
+	err := repo.withRetry(func(r *gogit.Repository) error {
+		out = make([]*CommitInfo, 0)
+		ref, err := r.Head()
+		if err != nil {
+			if errors.Is(err, plumbing.ErrReferenceNotFound) {
+				return nil
+			}
+			return fmt.Errorf("reading HEAD: %w", err)
+		}
+		iter, err := r.Log(&gogit.LogOptions{From: ref.Hash(), Order: gogit.LogOrderCommitterTime})
+		if err != nil {
+			return fmt.Errorf("git log: %w", err)
+		}
+		defer iter.Close()
+
+		for {
+			c, err := iter.Next()
+			if err != nil {
+				if !errors.Is(err, io.EOF) && isStalePackErr(err) {
+					return fmt.Errorf("git log: %w", err)
+				}
+				break
+			}
+			if c.Author.When.After(untilBound) {
+				continue
+			}
+			if c.Author.When.Before(sinceBound) {
+				break
+			}
+			if authorEmail != "" && !strings.EqualFold(c.Author.Email, authorEmail) {
+				continue
+			}
+			summary := strings.SplitN(c.Message, "\n", 2)[0]
+			out = append(out, &CommitInfo{
+				SHA:     c.Hash.String(),
+				Message: summary,
+				Author:  c.Author.Name,
+				When:    c.Author.When,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (repo *Repo) firstCommitDateNative(relPath string) (time.Time, error) {
 	out, err := exec.Command(
 		"git", "-C", repo.root,

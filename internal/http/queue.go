@@ -4,7 +4,11 @@ package http
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/kaos-control/kaos-control/internal/config"
@@ -43,7 +47,7 @@ func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 	// Look up the project to validate and check role.
 	// An unrecognised project name is treated as a bad request (400) because
 	// the client supplied an invalid value for the `project` field.
-	p, ok := s.projects[req.Project]
+	p, ok := s.GetProject(req.Project)
 	if !ok {
 		writeJSON(w, http.StatusBadRequest, apiError("bad_request", "unknown project: "+req.Project))
 		return
@@ -68,7 +72,7 @@ func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 	allowed := append([]string{RoleProductOwner}, agentCfg.Roles...)
 	userRoles := cfg.RolesFor(user.Email)
 	if !hasAnyRole(userRoles, allowed...) {
-		writeJSON(w, http.StatusForbidden, apiError("forbidden", "insufficient role to enqueue this agent"))
+		writeJSON(w, http.StatusForbidden, apiError("forbidden", "role required: "+strings.Join(allowed, ",")))
 		return
 	}
 
@@ -126,6 +130,48 @@ func (s *Server) handleListQueue(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snap)
 }
 
+// handleListQueueJobs returns a filtered list of queue jobs.
+// GET /api/queue/jobs?project=&state=&limit=
+func (s *Server) handleListQueueJobs(w http.ResponseWriter, r *http.Request) {
+	user := userFromCtx(r.Context())
+	if user == nil {
+		writeJSON(w, http.StatusUnauthorized, apiError("unauthorized", "authentication required"))
+		return
+	}
+
+	project := r.URL.Query().Get("project")
+	stateStr := r.URL.Query().Get("state")
+	if stateStr != "" && !queue.IsValidState(queue.JobState(stateStr)) {
+		writeJSON(w, http.StatusBadRequest, apiError("bad_request", "invalid state: "+stateStr))
+		return
+	}
+
+	limit := 0
+	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
+		v, err := strconv.Atoi(limitStr)
+		if err != nil || v < 0 {
+			writeJSON(w, http.StatusBadRequest, apiError("bad_request", "invalid limit: must be a non-negative integer"))
+			return
+		}
+		limit = v
+	}
+
+	if s.queue == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"jobs": []*queue.Job{}})
+		return
+	}
+
+	jobs, err := s.queue.ListJobs(project, queue.JobState(stateStr), limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, apiError("queue_error", err.Error()))
+		return
+	}
+	if jobs == nil {
+		jobs = []*queue.Job{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+}
+
 // handleCancelQueue cancels a pending queue job.
 // DELETE /api/queue/{id}
 func (s *Server) handleCancelQueue(w http.ResponseWriter, r *http.Request) {
@@ -169,6 +215,7 @@ func (s *Server) handleCancelQueue(w http.ResponseWriter, r *http.Request) {
 
 // handlePauseQueue manually pauses the queue.
 // POST /api/queue/pause
+// Optional JSON body: {"reason": "..."} (defaults to "manual" when omitted or blank).
 func (s *Server) handlePauseQueue(w http.ResponseWriter, r *http.Request) {
 	if s.queue == nil {
 		writeJSON(w, http.StatusServiceUnavailable, apiError("not_configured", "queue not available"))
@@ -177,7 +224,20 @@ func (s *Server) handlePauseQueue(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAppRole(w, r, RoleProductOwner, RoleDevops) {
 		return
 	}
-	s.queue.Pause("manual")
+	reason := "manual"
+	if r.Body != nil {
+		var req struct {
+			Reason string `json:"reason"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, apiError("bad_request", "invalid JSON: "+err.Error()))
+			return
+		}
+		if trimmed := strings.TrimSpace(req.Reason); trimmed != "" {
+			reason = trimmed
+		}
+	}
+	s.queue.Pause(reason)
 	w.WriteHeader(http.StatusNoContent)
 }
 

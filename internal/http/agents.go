@@ -9,10 +9,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/kaos-control/kaos-control/internal/agent"
 	"github.com/kaos-control/kaos-control/internal/config"
+	kgit "github.com/kaos-control/kaos-control/internal/git"
 	"github.com/kaos-control/kaos-control/internal/index"
 )
 
@@ -189,33 +191,28 @@ func (s *Server) handleStartAgentRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"run_id": runID})
 }
 
-// handleListAgentRuns lists run records, filtered by optional ?status= and ?target_path= query params.
+// handleListAgentRuns lists run records, filtered by optional ?status=, ?target_path=, and ?limit= query params.
 func (s *Server) handleListAgentRuns(w http.ResponseWriter, r *http.Request) {
 	p := projectFromCtx(r.Context())
 	if p.Agents == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"runs": []any{}})
 		return
 	}
-	if targetPath := r.URL.Query().Get("target_path"); targetPath != "" {
-		runs, err := p.Agents.ListRunsByTargetPath(targetPath)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, apiError("db_error", err.Error()))
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
-		return
-	}
 	status := r.URL.Query().Get("status")
+	targetPath := r.URL.Query().Get("target_path")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	runs, err := p.Agents.ListRuns(status, limit)
+	runs, err := p.Agents.ListRunsFiltered(status, targetPath, limit)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError("db_error", err.Error()))
 		return
 	}
+	if runs == nil {
+		runs = []*index.AgentRunRow{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
 }
 
-// handleGetAgentRun returns detail for a single run.
+// handleGetAgentRun returns detail for a single run, including associated git commits.
 func (s *Server) handleGetAgentRun(w http.ResponseWriter, r *http.Request) {
 	p := projectFromCtx(r.Context())
 	if p.Agents == nil {
@@ -232,7 +229,23 @@ func (s *Server) handleGetAgentRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, apiError("not_found", "run not found"))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"run": run})
+
+	commits := make([]*kgit.CommitInfo, 0)
+	if p.Git != nil && !run.StartedAt.IsZero() {
+		until := time.Now()
+		if run.FinishedAt != nil && !run.FinishedAt.IsZero() {
+			until = *run.FinishedAt
+		}
+		authorEmail := ""
+		if ag, ok := p.Agents.GetAgent(run.AgentName); ok && ag != nil {
+			authorEmail = ag.GitIdentity.Email
+		}
+		if found, err := p.Git.CommitsBetween(run.StartedAt, until, authorEmail); err == nil && found != nil {
+			commits = found
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"run": run, "commits": commits})
 }
 
 // handleKillAgentRun sends SIGTERM to a running agent.
@@ -248,6 +261,28 @@ func (s *Server) handleKillAgentRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	runID := chi.URLParam(r, "run_id")
+	run, err := p.Agents.GetRun(runID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, apiError("db_error", err.Error()))
+		return
+	}
+	if run == nil {
+		writeJSON(w, http.StatusNotFound, apiError("not_found", "run not found"))
+		return
+	}
+
+	allowed := []string{RoleProductOwner}
+	cfg := p.Config()
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == run.AgentName {
+			allowed = append(allowed, cfg.Agents[i].Roles...)
+			break
+		}
+	}
+	if !requireRole(w, r, p, allowed...) {
+		return
+	}
+
 	if err := p.Agents.Kill(runID); err != nil {
 		writeJSON(w, http.StatusConflict, apiError("kill_error", err.Error()))
 		return

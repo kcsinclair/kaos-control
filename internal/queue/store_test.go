@@ -331,3 +331,97 @@ func TestDequeueSkipping_EmptyBlockedBehavesLikeDequeue(t *testing.T) {
 		t.Fatalf("expected the only pending job to be dequeued, got %+v", got)
 	}
 }
+
+func TestListJobs_FiltersAndOrdering(t *testing.T) {
+	s := openTestStore(t)
+
+	// Empty store returns non-nil empty slice.
+	empty, err := s.ListJobs("", "", 0)
+	if err != nil {
+		t.Fatalf("ListJobs empty: %v", err)
+	}
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("expected empty non-nil slice, got %#v", empty)
+	}
+
+	// Create 12 completed jobs in proj-a so we verify >10 terminal jobs are returned.
+	for i := 0; i < 12; i++ {
+		j := job("proj-a", "lifecycle/ideas/done-"+string(rune('a'+i))+".md", "analyst", "alice@example.com")
+		if err := s.Enqueue(j); err != nil {
+			t.Fatalf("Enqueue completed[%d]: %v", i, err)
+		}
+		dq, err := s.Dequeue()
+		if err != nil || dq == nil {
+			t.Fatalf("Dequeue completed[%d]: %v", i, err)
+		}
+		if err := s.MarkTerminal(dq.ID, StateCompleted, ""); err != nil {
+			t.Fatalf("MarkTerminal[%d]: %v", i, err)
+		}
+	}
+
+	// Create 1 failed job in proj-b.
+	if err := s.Enqueue(job("proj-b", "lifecycle/ideas/fail.md", "analyst", "alice@example.com")); err != nil {
+		t.Fatal(err)
+	}
+	dqFail, _ := s.Dequeue()
+	if err := s.MarkTerminal(dqFail.ID, StateFailed, "boom"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 1 running job in proj-a and 2 pending jobs (proj-a, proj-b).
+	if err := s.Enqueue(job("proj-a", "lifecycle/ideas/run.md", "analyst", "alice@example.com")); err != nil {
+		t.Fatal(err)
+	}
+	running, _ := s.Dequeue()
+	if err := s.Enqueue(job("proj-a", "lifecycle/ideas/pend1.md", "analyst", "alice@example.com")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Enqueue(job("proj-b", "lifecycle/ideas/pend2.md", "analyst", "alice@example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unfiltered: running first, then pending by position ASC, then terminal jobs (all 16).
+	all, err := s.ListJobs("", "", 0)
+	if err != nil {
+		t.Fatalf("ListJobs all: %v", err)
+	}
+	if len(all) != 16 {
+		t.Fatalf("expected 16 jobs, got %d", len(all))
+	}
+	if all[0].ID != running.ID || all[0].State != StateRunning {
+		t.Errorf("first job should be running (%s), got %+v", running.ID, all[0])
+	}
+	if all[1].ArtifactPath != "lifecycle/ideas/pend1.md" || all[2].ArtifactPath != "lifecycle/ideas/pend2.md" {
+		t.Errorf("pending jobs out of order: [1]=%s [2]=%s", all[1].ArtifactPath, all[2].ArtifactPath)
+	}
+
+	// Project filter.
+	projB, err := s.ListJobs("proj-b", "", 0)
+	if err != nil {
+		t.Fatalf("ListJobs proj-b: %v", err)
+	}
+	if len(projB) != 2 {
+		t.Fatalf("expected 2 jobs for proj-b, got %d", len(projB))
+	}
+	if projB[0].State != StatePending || projB[1].State != StateFailed {
+		t.Errorf("unexpected proj-b order: %q, %q", projB[0].State, projB[1].State)
+	}
+
+	// State filter with >10 completed jobs.
+	completed, err := s.ListJobs("", StateCompleted, 0)
+	if err != nil {
+		t.Fatalf("ListJobs completed: %v", err)
+	}
+	if len(completed) != 12 {
+		t.Fatalf("expected 12 completed jobs, got %d", len(completed))
+	}
+
+	// Limit filter.
+	limited, err := s.ListJobs("", StateCompleted, 5)
+	if err != nil {
+		t.Fatalf("ListJobs limited: %v", err)
+	}
+	if len(limited) != 5 {
+		t.Fatalf("expected 5 jobs with limit=5, got %d", len(limited))
+	}
+}
