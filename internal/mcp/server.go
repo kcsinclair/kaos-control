@@ -43,6 +43,7 @@ func NewServer(version string, backend Backend) *Server {
 		tools:   make(map[string]toolEntry),
 	}
 	s.registerReadTools()
+	s.registerWriteTools()
 	return s
 }
 
