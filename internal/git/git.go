@@ -276,6 +276,192 @@ func (repo *Repo) FirstCommitDate(relPath string) (time.Time, error) {
 	return oldest, nil
 }
 
+// HeadSHA returns the full 40-character commit hash of HEAD.
+func (repo *Repo) HeadSHA() (string, error) {
+	var sha string
+	err := repo.withRetry(func(r *gogit.Repository) error {
+		ref, err := r.Head()
+		if err != nil {
+			return fmt.Errorf("reading HEAD: %w", err)
+		}
+		sha = ref.Hash().String()
+		return nil
+	})
+	return sha, err
+}
+
+// CommitsSinceFull returns commits reachable from HEAD authored at or after
+// since, with their full commit messages (subject and body), newest first.
+// It tries a native `git log` fast path first and falls back to go-git so
+// milestone verification completes well under 500 ms on normal repositories.
+func (repo *Repo) CommitsSinceFull(since time.Time) ([]*CommitInfo, error) {
+	if out, err := repo.commitsSinceFullNative(since); err == nil {
+		return out, nil
+	}
+
+	sinceBound := since
+	if !sinceBound.IsZero() {
+		sinceBound = sinceBound.Truncate(time.Second)
+	}
+
+	var out []*CommitInfo
+	err := repo.withRetry(func(r *gogit.Repository) error {
+		out = nil
+		ref, err := r.Head()
+		if err != nil {
+			if errors.Is(err, plumbing.ErrReferenceNotFound) {
+				return nil
+			}
+			return fmt.Errorf("reading HEAD: %w", err)
+		}
+		iter, err := r.Log(&gogit.LogOptions{From: ref.Hash(), Order: gogit.LogOrderCommitterTime})
+		if err != nil {
+			return fmt.Errorf("git log: %w", err)
+		}
+		defer iter.Close()
+
+		for {
+			c, err := iter.Next()
+			if err != nil {
+				if !errors.Is(err, io.EOF) && isStalePackErr(err) {
+					return fmt.Errorf("git log: %w", err)
+				}
+				break
+			}
+			if !sinceBound.IsZero() && c.Author.When.Before(sinceBound) {
+				break
+			}
+			out = append(out, &CommitInfo{
+				SHA:     c.Hash.String(),
+				Message: strings.TrimSpace(c.Message),
+				Author:  c.Author.Name,
+				When:    c.Author.When,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (repo *Repo) commitsSinceFullNative(since time.Time) ([]*CommitInfo, error) {
+	args := []string{"-C", repo.root, "log", "--format=%H%x1f%aN%x1f%aI%x1f%B%x1e"}
+	sinceBound := since
+	if !sinceBound.IsZero() {
+		sinceBound = sinceBound.Truncate(time.Second)
+		// Pass a 1-second margin to git --since (which checks committer date)
+		// and enforce exact author-date filtering below.
+		args = append(args, "--since="+sinceBound.Add(-time.Second).Format(time.RFC3339))
+	}
+	raw, err := exec.Command("git", args...).Output()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*CommitInfo, 0)
+	for _, rec := range strings.Split(string(raw), "\x1e") {
+		rec = strings.TrimLeft(rec, "\r\n")
+		if rec == "" {
+			continue
+		}
+		parts := strings.SplitN(rec, "\x1f", 4)
+		if len(parts) < 4 {
+			continue
+		}
+		when, err := time.Parse(time.RFC3339, strings.TrimSpace(parts[2]))
+		if err != nil {
+			continue
+		}
+		if !sinceBound.IsZero() && when.Before(sinceBound) {
+			continue
+		}
+		out = append(out, &CommitInfo{
+			SHA:     strings.TrimSpace(parts[0]),
+			Message: strings.TrimSpace(parts[3]),
+			Author:  parts[1],
+			When:    when,
+		})
+	}
+	return out, nil
+}
+
+// FirstInDevelopmentTime scans the commit history of relPath for the earliest
+// commit whose message indicates a transition to in-development (containing
+// "→ in-development" or "-> in-development"). If no such commit exists, it
+// falls back to FirstCommitDate(relPath).
+func (repo *Repo) FirstInDevelopmentTime(relPath string) (time.Time, error) {
+	if t, ok, err := repo.firstInDevelopmentTimeNative(relPath); err == nil && ok {
+		return t, nil
+	}
+
+	var matched time.Time
+	err := repo.withRetry(func(r *gogit.Repository) error {
+		matched = time.Time{}
+		iter, err := r.Log(&gogit.LogOptions{
+			FileName: &relPath,
+			Order:    gogit.LogOrderCommitterTime,
+		})
+		if err != nil {
+			return fmt.Errorf("git log %s: %w", relPath, err)
+		}
+		defer iter.Close()
+
+		for {
+			c, err := iter.Next()
+			if err != nil {
+				if !errors.Is(err, io.EOF) && isStalePackErr(err) {
+					return fmt.Errorf("git log %s: %w", relPath, err)
+				}
+				break
+			}
+			if isInDevelopmentTransitionMsg(c.Message) {
+				// Log iterates newest-first; overwriting keeps the earliest match.
+				matched = c.Author.When
+			}
+		}
+		return nil
+	})
+	if err == nil && !matched.IsZero() {
+		return matched, nil
+	}
+	return repo.FirstCommitDate(relPath)
+}
+
+func (repo *Repo) firstInDevelopmentTimeNative(relPath string) (time.Time, bool, error) {
+	raw, err := exec.Command(
+		"git", "-C", repo.root,
+		"log", "--format=%aI%x1f%B%x1e", "--reverse", "--", relPath,
+	).Output()
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	for _, rec := range strings.Split(string(raw), "\x1e") {
+		rec = strings.TrimLeft(rec, "\r\n")
+		if rec == "" {
+			continue
+		}
+		parts := strings.SplitN(rec, "\x1f", 2)
+		if len(parts) < 2 {
+			continue
+		}
+		if !isInDevelopmentTransitionMsg(parts[1]) {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, strings.TrimSpace(parts[0]))
+		if err != nil {
+			continue
+		}
+		return t, true, nil
+	}
+	return time.Time{}, false, nil
+}
+
+func isInDevelopmentTransitionMsg(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "→ in-development") || strings.Contains(lower, "-> in-development")
+}
+
 // CommitsSince returns commits reachable from HEAD whose author date is at
 // or after since, newest first — used to detect whether an interrupted
 // agent run reached its commit step before failing (agent-switchover-and-
