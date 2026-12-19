@@ -163,13 +163,31 @@ func extractTextFromJSONLogLine(line string) ([]string, bool) {
 	var blocks []string
 
 	// Claude / openai-compatible result frame: {"type":"result","result":"..."}
-	// Agy result frame: {"event":"result","result":"..."} or {"event":"result","content":"..."}
+	// Agy result frame: {"event":"result","result":{"response":"..."}} or {"event":"result","result":"..."}
 	if typ == "result" || event == "result" {
 		for _, field := range []string{"result", "content", "text", "response"} {
 			if raw, ok := obj[field]; ok {
 				var s string
 				if err := json.Unmarshal(raw, &s); err == nil && s != "" {
 					blocks = append(blocks, s)
+					continue
+				}
+				// Handle nested agy result object: {"result":{"response":"..."}}
+				var nested struct {
+					Response string `json:"response"`
+					Text     string `json:"text"`
+					Content  string `json:"content"`
+				}
+				if err := json.Unmarshal(raw, &nested); err == nil {
+					if nested.Response != "" {
+						blocks = append(blocks, nested.Response)
+					}
+					if nested.Text != "" {
+						blocks = append(blocks, nested.Text)
+					}
+					if nested.Content != "" {
+						blocks = append(blocks, nested.Content)
+					}
 				}
 			}
 		}

@@ -163,6 +163,20 @@ type Run struct {
 	// ceiling in error_details and remediation.
 	effectiveTimeout time.Duration
 	timeoutSource    string
+
+	// Definition of Done tracking (agent-definition-of-done BE-4).
+	AgentRoles                []string
+	AutoContinueCount         int
+	DoDConfig                 config.ResolvedDefinitionOfDone
+	PreRunHeadSHA             string
+	PreRunCompletedMilestones []string
+}
+
+// StartRunOptions carries optional parameters for Manager.StartRunWithOptions.
+type StartRunOptions struct {
+	Role              string
+	ResumePrompt      string // prepended to rendered prompt when non-empty
+	AutoContinueCount int    // 0 for initial runs; incremented on auto-continue
 }
 
 // Process is a handle to a running agent.
@@ -618,6 +632,10 @@ type Manager struct {
 	hookServerAddr string
 	projectName    string
 
+	// projectCfg holds the latest project config snapshot (guarded by agentsMu)
+	// for resolving project-level definition_of_done and required_plans.
+	projectCfg *config.Project
+
 	// providers is the app-level list of registered LLM providers, used by
 	// the model-availability preflight (local-model-operability FR-2) to
 	// resolve an openai-compatible agent's provider config before starting
@@ -850,10 +868,31 @@ func (m *Manager) SetAgents(agents []config.AgentConfig) {
 	m.maybeCheckClaudeVersion(agents)
 }
 
+// SetProjectConfig updates the cached project configuration used to resolve
+// project-level definition_of_done and required_plans policies.
+func (m *Manager) SetProjectConfig(cfg *config.Project) {
+	m.agentsMu.Lock()
+	m.projectCfg = cfg
+	m.agentsMu.Unlock()
+}
+
+func (m *Manager) projectConfig() *config.Project {
+	m.agentsMu.RLock()
+	defer m.agentsMu.RUnlock()
+	return m.projectCfg
+}
+
 // StartRun initiates an agent run and returns the run_id.
 // agentName must match a configured agent. targetPath is the artifact to operate on.
 // role selects the prompt template; if empty, the agent's first role is used.
 func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role string, user *auth.User) (string, error) {
+	return m.StartRunWithOptions(ctx, agentName, targetPath, StartRunOptions{Role: role}, user)
+}
+
+// StartRunWithOptions initiates an agent run with optional resume preamble and
+// auto-continue attempt counter.
+func (m *Manager) StartRunWithOptions(ctx context.Context, agentName, targetPath string, opts StartRunOptions, user *auth.User) (string, error) {
+	role := opts.Role
 	ag, ok := m.GetAgent(agentName)
 	if !ok {
 		return "", ErrNotFound
@@ -885,6 +924,14 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 		"{target_path}", targetPath,
 		"{related_test}", targetPath, // populated for test artifacts; harmless for others
 	).Replace(promptTpl)
+
+	dodCfg := config.EffectiveDefinitionOfDone(m.projectConfig(), *ag)
+	if dodCfg.CompletionMarker {
+		prompt = EnsureCompletionMarkerDirective(prompt)
+	}
+	if resume := strings.TrimSpace(opts.ResumePrompt); resume != "" {
+		prompt = resume + "\n\n" + prompt
+	}
 
 	// Determine lineage and previous status from the target artifact (if present in index).
 	lineage := targetPath
@@ -1002,6 +1049,9 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 		BashAllowlist:       ag.BashAllowlist,
 		BashDenylist:        mergeDenylist(ag.BashDenylist),
 		ObserveOnly:         ag.ObserveOnly,
+		AgentRoles:          append([]string(nil), ag.Roles...),
+		AutoContinueCount:   opts.AutoContinueCount,
+		DoDConfig:           dodCfg,
 	}
 
 	// Refused bash calls are recorded on the run (denied_tool_calls) exactly as
@@ -1042,14 +1092,15 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 	// Insert run record.
 	now := time.Now()
 	runRow := &index.AgentRunRow{
-		RunID:      runID,
-		AgentName:  agentName,
-		Role:       role,
-		TargetPath: targetPath,
-		StartedAt:  now,
-		Status:     "running",
-		Driver:     run.Driver,
-		Provider:   run.ProviderName,
+		RunID:             runID,
+		AgentName:         agentName,
+		Role:              role,
+		TargetPath:        targetPath,
+		StartedAt:         now,
+		Status:            "running",
+		Driver:            run.Driver,
+		Provider:          run.ProviderName,
+		AutoContinueCount: opts.AutoContinueCount,
 	}
 	if err := m.idx.InsertAgentRun(runRow); err != nil {
 		m.cleanupRunState(runID)
@@ -1082,14 +1133,34 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 			}
 		}
 
-		if err := m.setArtifactStatus(targetPath, ag.ActiveStatus); err != nil {
+		if _, changed, err := m.setArtifactStatusIfChanged(targetPath, ag.ActiveStatus); err != nil {
 			slog.Warn("agent: setting active status", "target", targetPath, "status", ag.ActiveStatus, "err", err)
-		} else if m.git != nil {
+		} else if changed && m.git != nil {
 			authorName, authorEmail := m.git.ResolveIdentity()
 			msg := fmt.Sprintf("status(%s): %s → %s [run:%s]", lineage, prevStatus, ag.ActiveStatus, runID)
 			if _, commitErr := m.git.AddAndCommit([]string{targetPath}, msg, authorName, authorEmail); commitErr != nil {
 				slog.Error("agent: committing active status failed",
 					"run_id", runID, "target", targetPath, "status", ag.ActiveStatus, "err", commitErr)
+			}
+		}
+	}
+
+	// Capture pre-run baseline AFTER the active_status bookkeeping commit so
+	// the FR-4.2 zero-progress guard only counts commits/milestones produced
+	// by the agent run itself.
+	if m.git != nil {
+		if sha, err := m.git.HeadSHA(); err == nil {
+			run.PreRunHeadSHA = sha
+		}
+		if targetPath != "" && (targetArtifactType == "plan-backend" || targetArtifactType == "plan-frontend" || targetArtifactType == "plan-test") {
+			if absTarget, err := sandbox.Resolve(m.root, targetPath); err == nil {
+				if pm := artifact.ParsePlanMilestonesFile(absTarget, targetPath); !pm.ParseFailed && len(pm.Automated) > 0 {
+					since := m.inDevSinceTime(targetPath)
+					if commits, err := m.git.CommitsSinceFull(since); err == nil {
+						completed, _ := MatchMilestoneCommits(pm.Automated, commits)
+						run.PreRunCompletedMilestones = completed
+					}
+				}
 			}
 		}
 	}
@@ -1601,47 +1672,50 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 		failureReason = "truncated_stream"
 	}
 
-	// If configured and successful, mark the target artifact done before committing
-	// so the status change is bundled into the agent's commit automatically.
-	if status == "done" && run.TargetPath != "" {
-		// For test artifacts, successful completion transitions back to approved (system role).
-		// For all other artifacts, use the DoneOnSuccess flag as before.
-		targetRow, _ := m.idx.Get(run.TargetPath)
-		isTestArtifact := targetRow != nil && targetRow.Type == "test"
-
-		if isTestArtifact {
-			// Post-run: test artifact successfully completed QA → reset to approved.
-			if err := m.setArtifactStatus(run.TargetPath, "approved"); err != nil {
-				slog.Warn("agent: resetting test artifact to approved after successful QA run",
-					"target", run.TargetPath, "err", err)
-			} else {
-				slog.Info("agent: test artifact reset to approved after successful QA run",
-					"target", run.TargetPath, "run_id", run.RunID)
-			}
-		} else if run.DoneOnSuccess {
-			if err := m.setArtifactStatus(run.TargetPath, "done"); err != nil {
-				slog.Warn("agent: setting done status", "target", run.TargetPath, "err", err)
-			}
-		}
-	}
-
 	// Check for denied tool calls from claude-mediated runs (FR15/FR16).
 	denials := m.DeniedCalls(run.RunID)
 	hasDenials := len(denials) > 0
+
+	// Read the flushed run log and parse the terminal result event BEFORE DoD
+	// evaluation (NFR-4) so completion markers, token metrics, and test
+	// execution evidence reflect the complete run output.
+	var logContent string
+	var parsedRunResult *RunResult
+	var runResult any
+	if run.LogPath != "" {
+		if logData, readErr := os.ReadFile(run.LogPath); readErr == nil {
+			logContent = string(logData)
+			if parsed, parseErr := ParseRunResult(run.Driver, logContent); parseErr == nil {
+				parsedRunResult = parsed
+				runResult = parsed
+				metrics := index.AgentRunMetrics{
+					Model:               parsed.Model,
+					TotalCostUSD:        parsed.TotalCostUSD,
+					DurationApiMs:       parsed.DurationApiMs,
+					NumTurns:            int(parsed.NumTurns),
+					InputTokens:         parsed.Usage.InputTokens,
+					CacheCreationTokens: parsed.Usage.CacheCreationInputTokens,
+					CacheReadTokens:     parsed.Usage.CacheReadInputTokens,
+					OutputTokens:        parsed.Usage.OutputTokens,
+				}
+				if err := m.idx.UpdateAgentRunMetrics(run.RunID, metrics); err != nil {
+					slog.Warn("agent: persisting run metrics", "run_id", run.RunID, "err", err)
+				}
+			} else if run.Driver == "gemini-cli" {
+				slog.Warn("agent: gemini-cli run finished with no parseable agy result event",
+					"run_id", run.RunID, "agent", run.AgentName, "err", parseErr)
+			}
+		}
+	}
 
 	// Files the agent created or modified, derived from its own tool-use log.
 	// This is git-independent (works in non-git projects) and reflects exactly
 	// what the agent did — the source of truth for "output recorded".
 	produced := filesFromRunLog(run.LogPath, m.root)
 
-	// Commit any files produced within allowed paths — unless the run had
-	// denied tool calls, in which case we skip auto-commit (FR15). Git-visible
-	// changes are unioned into `produced` so anything the agent generated
-	// indirectly (e.g. via a Bash command) is also recorded.
-	//
-	// If git status or commit still fails (even after kgit.Repo reopens and
-	// retries on stale packfiles), record the failure on the run row, broadcast
-	// payload, and feed event rather than silently dropping the commit.
+	// NFR-4: Commit any files produced within allowed paths BEFORE DoD
+	// evaluation so git log and the SQLite index reflect the true final state
+	// of the run. Skip auto-commit when the run had denied tool calls (FR15).
 	var gitErr error
 	var gitOp string
 	if m.git != nil && !hasDenials {
@@ -1718,8 +1792,134 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 		}
 	}
 
-	// Release lock.
-	_ = m.locks.Release(lineage)
+	// Snapshot HEAD right after agent work (and before any post-DoD status
+	// bookkeeping commit) so the FR-4.2 zero-progress guard only counts actual
+	// work committed by the agent run.
+	var postAgentHeadSHA string
+	if m.git != nil {
+		if sha, err := m.git.HeadSHA(); err == nil {
+			postAgentHeadSHA = sha
+		}
+	}
+
+	// Definition of Done evaluation (FR-1, FR-2, FR-3, FR-5, NFR-4).
+	var dodEval *DoDEvaluation
+	var forwardProgress bool
+	if status == "done" && run.TargetPath != "" {
+		targetRow, _ := m.idx.Get(run.TargetPath)
+		isTestArtifact := targetRow != nil && targetRow.Type == "test"
+
+		var commits []*kgit.CommitInfo
+		if m.git != nil {
+			since := m.inDevSinceTime(run.TargetPath)
+			if found, err := m.git.CommitsSinceFull(since); err == nil {
+				commits = found
+			}
+		}
+		var reqPlans config.RequiredPlans
+		if pcfg := m.projectConfig(); pcfg != nil {
+			reqPlans = pcfg.RequiredPlans
+		}
+		absTarget, resolveErr := sandbox.Resolve(m.root, run.TargetPath)
+		var eval DoDEvaluation
+		if resolveErr != nil {
+			eval = DoDEvaluation{
+				CompletionStatus: "partial",
+				ShouldMarkDone:   false,
+				Reason:           fmt.Sprintf("invalid target path %q: %v", run.TargetPath, resolveErr),
+			}
+		} else {
+			eval = EvaluateDoD(DoDEvalInput{
+				TargetPath:    run.TargetPath,
+				TargetAbsPath: absTarget,
+				AgentRole:     run.Role,
+				AgentRoles:    run.AgentRoles,
+				AllowedPaths:  run.AllowedPaths,
+				DoneOnSuccess: run.DoneOnSuccess,
+				DoDConfig:     run.DoDConfig,
+				RequiredPlans: reqPlans,
+				Commits:       commits,
+				LogContent:    logContent,
+				RunResult:     parsedRunResult,
+				ProducedFiles: produced,
+				Index:         m.idx,
+			})
+		}
+		dodEval = &eval
+
+		// Stamp DoD outcomes onto the run record.
+		cs := eval.CompletionStatus
+		row.CompletionStatus = &cs
+		if eval.MilestonesTotal > 0 {
+			mt := eval.MilestonesTotal
+			row.MilestonesTotal = &mt
+			completed := eval.MilestonesCompleted
+			if completed == nil {
+				completed = []string{}
+			}
+			remaining := eval.MilestonesRemaining
+			if remaining == nil {
+				remaining = []string{}
+			}
+			row.MilestonesCompleted = completed
+			row.MilestonesRemaining = remaining
+		}
+		if len(eval.MilestonesManual) > 0 {
+			row.MilestonesManual = eval.MilestonesManual
+		}
+		row.AutoContinueCount = run.AutoContinueCount
+
+		if eval.MarkerMismatch {
+			warnMsg := fmt.Sprintf("# dod_warning: %s", maskSecretsInText(eval.Reason))
+			if run.LogPath != "" {
+				appendRunLogLine(run.LogPath, warnMsg)
+			}
+			if row.ErrorDetails == nil {
+				row.ErrorDetails = make(map[string]any)
+			}
+			row.ErrorDetails["marker_mismatch"] = true
+			row.ErrorDetails["dod_reason"] = maskSecretsInText(eval.Reason)
+		}
+
+		// Compute FR-4.2 forward-progress signal: either HEAD advanced from
+		// agent work or at least one new milestone was satisfied.
+		forwardProgress = computeForwardProgress(run.PreRunHeadSHA, postAgentHeadSHA, run.PreRunCompletedMilestones, eval.MilestonesCompleted)
+
+		// Apply artifact status transition (never clobbering self-blocked artifacts).
+		if !eval.PreserveBlocked {
+			desiredStatus := ""
+			if isTestArtifact {
+				if eval.CompletionStatus != "partial" {
+					desiredStatus = "approved"
+				}
+			} else if eval.ShouldMarkDone {
+				desiredStatus = "done"
+			} else if eval.CompletionStatus == "partial" && run.DoneOnSuccess {
+				desiredStatus = "in-development"
+			}
+
+			if desiredStatus != "" {
+				prevStat, changed, statusErr := m.setArtifactStatusIfChanged(run.TargetPath, desiredStatus)
+				if statusErr != nil {
+					slog.Warn("agent: updating artifact status after DoD",
+						"target", run.TargetPath, "status", desiredStatus, "err", statusErr)
+				} else if changed {
+					if isTestArtifact && desiredStatus == "approved" {
+						slog.Info("agent: test artifact reset to approved after successful QA run",
+							"target", run.TargetPath, "run_id", run.RunID)
+					}
+					if m.git != nil && !hasDenials {
+						authorName, authorEmail := m.git.ResolveIdentity()
+						msg := fmt.Sprintf("status(%s): %s → %s [run:%s]", lineage, prevStat, desiredStatus, run.RunID)
+						if _, commitErr := m.git.AddAndCommit([]string{run.TargetPath}, msg, authorName, authorEmail); commitErr != nil {
+							slog.Error("agent: committing post-DoD status change failed",
+								"run_id", run.RunID, "target", run.TargetPath, "status", desiredStatus, "err", commitErr)
+						}
+					}
+				}
+			}
+		}
+	}
 
 	// Persist denial records in the run row (FR21).
 	if hasDenials {
@@ -1934,6 +2134,10 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 	}
 	_ = m.idx.UpdateAgentRun(row)
 
+	// Release the lineage lock after the run record and post-DoD artifact
+	// transitions have been persisted (NFR-4).
+	_ = m.locks.Release(lineage)
+
 	// Pause queue if there were denials (FR16).
 	// Pausing the whole queue on ANY denial proved too blunt: an allowlist miss
 	// is routine — the agent guesses a command, is refused, adapts, and finishes
@@ -1966,39 +2170,23 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 		feedEventType = "agent_failed"
 	}
 
-	// Attempt to parse the run result from the log. Persist metrics into the
-	// run record and include the result in the broadcast payload.
-	// Parsing errors are non-fatal — the broadcast proceeds with result: null
-	// (expected for Ollama runs or logs without a result line).
-	var runResult any
-	if run.LogPath != "" {
-		if logData, readErr := os.ReadFile(run.LogPath); readErr == nil {
-			if parsed, parseErr := ParseRunResult(run.Driver, string(logData)); parseErr == nil {
-				runResult = parsed
-				metrics := index.AgentRunMetrics{
-					Model:               parsed.Model,
-					TotalCostUSD:        parsed.TotalCostUSD,
-					DurationApiMs:       parsed.DurationApiMs,
-					NumTurns:            int(parsed.NumTurns),
-					InputTokens:         parsed.Usage.InputTokens,
-					CacheCreationTokens: parsed.Usage.CacheCreationInputTokens,
-					CacheReadTokens:     parsed.Usage.CacheReadInputTokens,
-					OutputTokens:        parsed.Usage.OutputTokens,
-				}
-				if err := m.idx.UpdateAgentRunMetrics(run.RunID, metrics); err != nil {
-					slog.Warn("agent: persisting run metrics", "run_id", run.RunID, "err", err)
-				}
-			} else if run.Driver == "gemini-cli" {
-				// NFR-2 degradation visibility: a gemini-cli run with no
-				// parseable agy result line means agy fell back to plain text
-				// (e.g. rejected --output-format stream-json) or crashed
-				// before emitting one. The run still completed and logged its
-				// output (M4/M5 handle that); surface the gap explicitly
-				// rather than silently reporting result:null.
-				slog.Warn("agent: gemini-cli run finished with no parseable agy result event",
-					"run_id", run.RunID, "agent", run.AgentName, "err", parseErr)
-			}
-		}
+	// Broadcast milestone progress update when milestone data is present (FR-6.2).
+	if dodEval != nil && (dodEval.MilestonesTotal > 0 || len(dodEval.MilestonesManual) > 0) {
+		m.hub.Broadcast(hub.Event{
+			Type: "agent.milestone_update",
+			Payload: map[string]any{
+				"run_id":               run.RunID,
+				"agent":                run.AgentName,
+				"target_path":          row.TargetPath,
+				"completion_status":    dodEval.CompletionStatus,
+				"milestones_total":     dodEval.MilestonesTotal,
+				"milestones_completed": nonNilStrings(dodEval.MilestonesCompleted),
+				"milestones_remaining": nonNilStrings(dodEval.MilestonesRemaining),
+				"milestones_manual":    nonNilStrings(dodEval.MilestonesManual),
+				"auto_continue_count":  run.AutoContinueCount,
+				"marker_mismatch":      dodEval.MarkerMismatch,
+			},
+		})
 	}
 
 	failedPayload := map[string]any{
@@ -2010,6 +2198,19 @@ func (m *Manager) supervise(ctx context.Context, cancel context.CancelFunc, run 
 		"target_path":       row.TargetPath,
 		"result":            runResult,
 		"denied_tool_calls": row.DeniedToolCalls,
+	}
+	if dodEval != nil {
+		failedPayload["completion_status"] = dodEval.CompletionStatus
+		failedPayload["milestones_total"] = dodEval.MilestonesTotal
+		failedPayload["milestones_completed"] = nonNilStrings(dodEval.MilestonesCompleted)
+		failedPayload["milestones_remaining"] = nonNilStrings(dodEval.MilestonesRemaining)
+		failedPayload["milestones_manual"] = nonNilStrings(dodEval.MilestonesManual)
+		failedPayload["auto_continue_count"] = run.AutoContinueCount
+		failedPayload["marker_mismatch"] = dodEval.MarkerMismatch
+		if dodEval.NextMilestone != "" {
+			failedPayload["next_milestone"] = dodEval.NextMilestone
+		}
+		failedPayload["forward_progress"] = forwardProgress
 	}
 	if failureReason != "" {
 		failedPayload["failure_reason"] = failureReason
@@ -2137,6 +2338,10 @@ func (m *Manager) killAndFail(
 	row.Remediation = remediation
 	row.ErrorDetails = map[string]any{"observed_permission_mode": observedMode}
 	_ = m.idx.UpdateAgentRun(row)
+
+	// Release the lineage lock after the run record and post-DoD artifact
+	// transitions have been persisted (NFR-4).
+	_ = m.locks.Release(lineage)
 
 	// Release lineage lock.
 	_ = m.locks.Release(lineage)
@@ -2583,6 +2788,82 @@ func (m *Manager) setArtifactStatus(relPath, status string) error {
 	}
 	_ = m.idx.IndexFile(absPath)
 	return nil
+}
+
+// setArtifactStatusIfChanged updates an artifact's frontmatter status only
+// when its current status differs from status, returning the previous status
+// and whether the file changed on disk.
+func (m *Manager) setArtifactStatusIfChanged(relPath, status string) (prevStatus string, changed bool, err error) {
+	absPath, err := sandbox.Resolve(m.root, relPath)
+	if err != nil {
+		return "", false, fmt.Errorf("resolving %s: %w", relPath, err)
+	}
+	raw, err := os.ReadFile(absPath)
+	if err != nil {
+		return "", false, fmt.Errorf("reading %s: %w", relPath, err)
+	}
+	parsed := artifact.Parse(raw, relPath, time.Time{})
+	prevStatus = parsed.FM.Status
+	if prevStatus == status {
+		return prevStatus, false, nil
+	}
+	patched, ok := artifact.PatchFrontmatterField(raw, "status", status)
+	if !ok {
+		return prevStatus, false, fmt.Errorf("status field not found in frontmatter of %s", relPath)
+	}
+	if string(patched) == string(raw) {
+		return prevStatus, false, nil
+	}
+	if err := os.WriteFile(absPath, patched, 0o644); err != nil {
+		return prevStatus, false, fmt.Errorf("writing %s: %w", relPath, err)
+	}
+	_ = m.idx.IndexFile(absPath)
+	return prevStatus, true, nil
+}
+
+// inDevSinceTime returns the commit lookback timestamp for milestone DoD
+// verification: earliest commit transitioning relPath to in-development,
+// falling back to earliest recorded run start for relPath in agent_runs.
+func (m *Manager) inDevSinceTime(relPath string) time.Time {
+	if m.git != nil {
+		if t, err := m.git.FirstInDevelopmentTime(relPath); err == nil && !t.IsZero() {
+			return t
+		}
+	}
+	if m.idx != nil {
+		if t, err := m.idx.EarliestRunStartForTargetPath(relPath); err == nil && !t.IsZero() {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+// computeForwardProgress reports whether the agent run made forward progress
+// for the FR-4.2 auto-continue zero-progress guard: either HEAD moved after
+// pre-run setup or at least one new milestone was satisfied.
+func computeForwardProgress(preSHA, postSHA string, preCompleted, postCompleted []string) bool {
+	if preSHA != "" && postSHA != "" && postSHA != preSHA {
+		return true
+	}
+	if len(postCompleted) > 0 {
+		seen := make(map[string]bool, len(preCompleted))
+		for _, id := range preCompleted {
+			seen[id] = true
+		}
+		for _, id := range postCompleted {
+			if !seen[id] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 func randomHex(n int) string {

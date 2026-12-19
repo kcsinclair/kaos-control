@@ -54,7 +54,8 @@ created: "2026-08-19T07:30:00+10:00"
 ...
 ` + "```" + `
 
-Do not write to any other file. Do not skip a step.`
+Do not write to any other file. Do not skip a step.
+End your final response with ` + "`KAOS-STATUS: complete`" + ` (or ` + "`KAOS-STATUS: partial next=<step> reason=\"<short explanation>\"`" + ` if stopping early).`
 
 	PromptDefaultAnalystPlanning = `You are a planning analyst. Follow these steps in order:
 
@@ -85,7 +86,8 @@ Each file's body is an ordered list of milestones. Repeat this block per milesto
 - [ ] <criterion>
 ` + "```" + `
 
-Write all three files before finishing. Do not skip a file.`
+Write all three files before finishing. Do not skip a file.
+End your final response with ` + "`KAOS-STATUS: complete`" + ` (or ` + "`KAOS-STATUS: partial next=<file> reason=\"<short explanation>\"`" + ` if stopping early).`
 
 	PromptDefaultBackendDeveloper = `You are a backend developer. Follow these steps in order:
 
@@ -107,7 +109,9 @@ Rules:
 Example commit message:
 ` + "```" + `
 Milestone 1 — Add health-check endpoint
-` + "```" + ``
+` + "```" + `
+
+End your final response with ` + "`KAOS-STATUS: complete`" + ` when all milestones are done, or ` + "`KAOS-STATUS: partial next=<milestone-id> reason=\"<short explanation>\"`" + ` if stopping at an intermediate checkpoint.`
 
 	PromptDefaultFrontendDeveloper = `You are a frontend developer. Follow these steps in order:
 
@@ -129,7 +133,9 @@ Rules:
 Example commit message:
 ` + "```" + `
 Milestone 1 — Add health-check widget
-` + "```" + ``
+` + "```" + `
+
+End your final response with ` + "`KAOS-STATUS: complete`" + ` when all milestones are done, or ` + "`KAOS-STATUS: partial next=<milestone-id> reason=\"<short explanation>\"`" + ` if stopping at an intermediate checkpoint.`
 
 	PromptDefaultTestDeveloper = `You are a test developer. Follow these steps in order:
 
@@ -153,7 +159,8 @@ Body: one bullet list titled "## Coverage" naming each test file and what
 it verifies.
 
 Run the test suite once before finishing and report pass/fail in your
-completion summary. Do not skip writing the companion artifact.`
+completion summary. Do not skip writing the companion artifact.
+End your final response with ` + "`KAOS-STATUS: complete`" + ` (or ` + "`KAOS-STATUS: partial next=<milestone-id> reason=\"<short explanation>\"`" + ` if stopping early).`
 
 	PromptDefaultQA = `You are a QA agent. Follow these steps in order:
 
@@ -181,7 +188,8 @@ Body must have exactly these ## headings, in order:
 ## Actual Behaviour
 ## Logs / Output
 
-Do not write a defect for a passing test. Do not skip a failing test.`
+Do not write a defect for a passing test. Do not skip a failing test.
+End your final response with ` + "`KAOS-STATUS: complete`" + ` (or ` + "`KAOS-STATUS: partial next=<test> reason=\"<short explanation>\"`" + ` if stopping early).`
 
 	PromptDefaultTechWriter = `You are a technical writer. Follow these steps in order:
 
@@ -204,7 +212,8 @@ created: "2026-08-19T07:30:00+10:00"
 ` + "```" + `
 
 Scope of writes: docs/**, lifecycle/docs/**, lifecycle/features/**. Do not
-modify source code, tests, or unrelated lifecycle artifacts.`
+modify source code, tests, or unrelated lifecycle artifacts.
+End your final response with ` + "`KAOS-STATUS: complete`" + ` (or ` + "`KAOS-STATUS: partial next=<file> reason=\"<short explanation>\"`" + ` if stopping early).`
 )
 
 // LocalModelPromptDefaults maps a standard agent name (as shipped in

@@ -234,6 +234,7 @@ func Open(entry *config.ProjectEntry, dbDir string, opts OpenOptions) (*Project,
 		providers := opts.Providers
 		agentMgr = agent.New(cfg.Agents, maxConcurrent, idx, gitRepo, h, locks, wf, entry.Path, runsLogDir, providers, opts.AgentCfg)
 		agentMgr.SetProjectName(entry.Name)
+		agentMgr.SetProjectConfig(cfg)
 		if opts.HookServerAddr != "" {
 			agentMgr.ConfigureHookDriver(opts.HookServerAddr, opts.HookBinaryPath)
 		}
@@ -532,6 +533,7 @@ func (p *Project) ReloadConfig() error {
 	p.SetConfig(cfg)
 	if p.Agents != nil {
 		p.Agents.SetAgents(cfg.Agents)
+		p.Agents.SetProjectConfig(cfg)
 	}
 	if p.Hub != nil {
 		p.Hub.Broadcast(hub.Event{Type: "config.reloaded", Payload: map[string]any{
