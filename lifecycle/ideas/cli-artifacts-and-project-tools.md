@@ -1,7 +1,7 @@
 ---
 title: kaos-control CLI for artifacts, questions, releases and project health
 type: idea
-status: planning
+status: done
 lineage: cli-artifacts-and-project-tools
 created: "2026-12-16T09:00:00+10:00"
 priority: normal
