@@ -1,7 +1,7 @@
 ---
 title: Per-Agent Sampling Parameters (temperature, top_p, max_tokens, …)
 type: idea
-status: approved
+status: clarifying
 lineage: agent-sampling-parameters
 created: "2026-11-26T10:00:00+10:00"
 priority: normal
