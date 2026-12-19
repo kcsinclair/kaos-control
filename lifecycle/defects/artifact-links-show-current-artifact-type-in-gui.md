@@ -11,6 +11,9 @@ labels:
     - ui
     - frontend
     - lifecycle
+assignees:
+    - role: frontend-developer
+      who: agent
 ---
 
 # Artifact view displays incorrect target types for outbound links
