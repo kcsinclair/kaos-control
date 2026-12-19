@@ -90,9 +90,15 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	milestoneProgress, err := p.Idx.LatestMilestoneProgressByTargetPath()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, apiError("db_error", err.Error()))
+		return
+	}
 	for _, item := range items {
 		item.AgentRunCount = counts[item.Path]
 		item.ActiveAgentStatus = activeStatuses[item.Path]
+		item.MilestoneProgress = milestoneProgress[item.Path]
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -133,16 +139,32 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body := artifact.Parse(raw, relPath, row.Mtime).Body
+	parsed := artifact.Parse(raw, relPath, row.Mtime)
+	body := parsed.Body
 	bodyHTML := artifact.RenderHTML(body)
 	sum := sha256.Sum256(raw)
 	fileSHA := hex.EncodeToString(sum[:])
 
+	// Enrich with live manual milestone sign-off state from disk and latest
+	// terminal run milestone progress from the index.
+	row.FM.ManualMilestones = parsed.FM.ManualMilestones
+	row.FM.ManualMilestonesApproved = parsed.FM.ManualMilestonesApproved
+	if mp, err := p.Idx.LatestMilestoneProgressForTargetPath(relPath); err == nil && mp != nil {
+		row.MilestoneProgress = mp
+	}
+	if row.MilestoneProgress != nil && len(row.MilestoneProgress.MilestonesManual) == 0 {
+		if pm := artifact.ParsePlanMilestones(raw, relPath); !pm.ParseFailed && len(pm.Manual) > 0 {
+			for _, m := range pm.Manual {
+				row.MilestoneProgress.MilestonesManual = append(row.MilestoneProgress.MilestonesManual, m.ID)
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"artifact": row,
-		"body":     body,
+		"artifact":  row,
+		"body":      body,
 		"body_html": bodyHTML,
-		"file_sha": fileSHA,
+		"file_sha":  fileSHA,
 	})
 }
 
