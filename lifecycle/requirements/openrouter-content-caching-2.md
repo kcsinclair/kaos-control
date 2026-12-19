@@ -253,6 +253,8 @@ ADR is required.** Evaluation against standing constraints:
    driver implement an automatic retry fallback similar to FR-2 in
    [[openrouter-token-metrics-extraction]]?
 
+> Yes
+
 2. **Dynamic Invalidation vs. Natural TTL:** Is an automatic cache clear desirable
    when a prompt template or agent definition in `lifecycle/config.yaml` is updated,
    or should cache invalidation remain strictly manual / TTL-based?
