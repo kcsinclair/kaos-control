@@ -57,6 +57,9 @@ type AgentUsageAggregate struct {
 	RunCount                  int64   `json:"run_count"`
 	SuccessCount              int64   `json:"success_count"`
 	FailureCount              int64   `json:"failure_count"`
+	PartialCount              int64   `json:"partial_count"`
+	PartialRate               float64 `json:"partial_rate"`
+	AutoContinuedCount        int64   `json:"auto_continued_count"`
 	MetricsUnavailableCount   int64   `json:"metrics_unavailable_count"`
 	TotalCostUSD              float64 `json:"total_cost_usd"`
 	TotalInputCostUSD         float64 `json:"total_input_cost_usd"`
@@ -94,6 +97,7 @@ type AgentUsageSeriesPoint struct {
 	RunCount                  int64     `json:"run_count"`
 	SuccessCount              int64     `json:"success_count"`
 	FailureCount              int64     `json:"failure_count"`
+	PartialCount              int64     `json:"partial_count"`
 	MeanDurationMs            float64   `json:"mean_duration_ms"`
 	MeanCostUSD               float64   `json:"mean_cost_usd"`
 	MeanOutputTokensPerSecond float64   `json:"mean_output_tokens_per_second"`
@@ -103,10 +107,12 @@ type AgentUsageSeriesPoint struct {
 
 // accumulator collects raw values for one dimension slice (overall, per-model, per-agent).
 type accumulator struct {
-	runCount                int64
-	successCount            int64
-	failureCount            int64
-	metricsUnavailableCount int64
+	runCount                 int64
+	successCount             int64
+	failureCount             int64
+	partialCount             int64
+	autoContinuedCount       int64
+	metricsUnavailableCount  int64
 	totalCostUSD            float64
 	totalInputCostUSD       float64
 	totalOutputCostUSD      float64
@@ -129,7 +135,7 @@ type accumulator struct {
 	ttftN   int64
 }
 
-func (a *accumulator) add(status string, metricsAvail bool, costUSD float64, durationApiMs int64,
+func (a *accumulator) add(status, completionStatus string, autoContinueCount int, metricsAvail bool, costUSD float64, durationApiMs int64,
 	inputTok, cacheCreate, cacheRead, outputTok int64, ttftMs *int64,
 	inputCostUSD, outputCostUSD float64) {
 
@@ -138,6 +144,12 @@ func (a *accumulator) add(status string, metricsAvail bool, costUSD float64, dur
 		a.successCount++
 	} else {
 		a.failureCount++
+	}
+	if completionStatus == "partial" {
+		a.partialCount++
+	}
+	if autoContinueCount > 0 {
+		a.autoContinuedCount++
 	}
 
 	if !metricsAvail {
@@ -179,6 +191,8 @@ func (a *accumulator) toAggregate() AgentUsageAggregate {
 		RunCount:                 a.runCount,
 		SuccessCount:             a.successCount,
 		FailureCount:             a.failureCount,
+		PartialCount:             a.partialCount,
+		AutoContinuedCount:       a.autoContinuedCount,
 		MetricsUnavailableCount:  a.metricsUnavailableCount,
 		TotalCostUSD:             a.totalCostUSD,
 		TotalInputCostUSD:        a.totalInputCostUSD,
@@ -188,6 +202,9 @@ func (a *accumulator) toAggregate() AgentUsageAggregate {
 		TotalCacheCreationTokens: a.totalCacheCreationTokens,
 		TotalCacheReadTokens:     a.totalCacheReadTokens,
 		TotalOutputTokens:        a.totalOutputTokens,
+	}
+	if a.runCount > 0 {
+		agg.PartialRate = float64(a.partialCount) / float64(a.runCount)
 	}
 
 	metricsN := int64(len(a.durationSlice))
@@ -234,9 +251,10 @@ func percentile(sorted []int64, p int) int64 {
 
 // seriesBucket accumulates series data for a single time bucket.
 type seriesBucket struct {
-	runCount    int64
+	runCount     int64
 	successCount int64
 	failureCount int64
+	partialCount int64
 	// for mean computations over metrics-available rows
 	durationSum       int64
 	durationN         int64
@@ -250,7 +268,7 @@ type seriesBucket struct {
 	cacheHitDenom     int64
 }
 
-func (b *seriesBucket) add(status string, metricsAvail bool, costUSD float64, durationApiMs int64,
+func (b *seriesBucket) add(status, completionStatus string, metricsAvail bool, costUSD float64, durationApiMs int64,
 	inputTok, cacheCreate, cacheRead, outputTok int64, ttftMs *int64) {
 
 	b.runCount++
@@ -258,6 +276,9 @@ func (b *seriesBucket) add(status string, metricsAvail bool, costUSD float64, du
 		b.successCount++
 	} else {
 		b.failureCount++
+	}
+	if completionStatus == "partial" {
+		b.partialCount++
 	}
 	if !metricsAvail {
 		return
@@ -287,6 +308,7 @@ func (b *seriesBucket) toPoint(start time.Time) AgentUsageSeriesPoint {
 		RunCount:     b.runCount,
 		SuccessCount: b.successCount,
 		FailureCount: b.failureCount,
+		PartialCount: b.partialCount,
 	}
 	if b.durationN > 0 {
 		pt.MeanDurationMs = float64(b.durationSum) / float64(b.durationN)
@@ -379,25 +401,27 @@ func BuildAgentUsageReport(idx *index.Index, f AgentUsageFilter) (*AgentUsageRep
 
 	for rows.Next() {
 		var (
-			runID         string
-			agentName     string
-			modelN        sql.NullString
-			startedAtUnix int64
-			status        string
-			ttftMsN       sql.NullInt64
-			costN         sql.NullFloat64
-			durApiMsN     sql.NullInt64
-			inputTokN     sql.NullInt64
-			cacheCreateN  sql.NullInt64
-			cacheReadN    sql.NullInt64
-			outputTokN    sql.NullInt64
-			metricsAvail  int
+			runID             string
+			agentName         string
+			modelN            sql.NullString
+			startedAtUnix     int64
+			status            string
+			ttftMsN           sql.NullInt64
+			costN             sql.NullFloat64
+			durApiMsN         sql.NullInt64
+			inputTokN         sql.NullInt64
+			cacheCreateN      sql.NullInt64
+			cacheReadN        sql.NullInt64
+			outputTokN        sql.NullInt64
+			metricsAvail      int
+			completionStatus  string
+			autoContinueCount int
 		)
 		if err := rows.Scan(
 			&runID, &agentName, &modelN, &startedAtUnix, &status,
 			&ttftMsN, &costN, &durApiMsN,
 			&inputTokN, &cacheCreateN, &cacheReadN, &outputTokN,
-			&metricsAvail,
+			&metricsAvail, &completionStatus, &autoContinueCount,
 		); err != nil {
 			return nil, fmt.Errorf("scanning row: %w", err)
 		}
@@ -435,19 +459,19 @@ func BuildAgentUsageReport(idx *index.Index, f AgentUsageFilter) (*AgentUsageRep
 		inCost, outCost := splitCost(modelStr, inputTok, cacheCreate, cacheRead, outputTok, costUSD)
 
 		// Overall accumulator.
-		overall.add(status, metricsOK, costUSD, durApiMs, inputTok, cacheCreate, cacheRead, outputTok, ttftPtr, inCost, outCost)
+		overall.add(status, completionStatus, autoContinueCount, metricsOK, costUSD, durApiMs, inputTok, cacheCreate, cacheRead, outputTok, ttftPtr, inCost, outCost)
 
 		// Per-model accumulator.
 		if _, ok := modelAccum[modelStr]; !ok {
 			modelAccum[modelStr] = &accumulator{}
 		}
-		modelAccum[modelStr].add(status, metricsOK, costUSD, durApiMs, inputTok, cacheCreate, cacheRead, outputTok, ttftPtr, inCost, outCost)
+		modelAccum[modelStr].add(status, completionStatus, autoContinueCount, metricsOK, costUSD, durApiMs, inputTok, cacheCreate, cacheRead, outputTok, ttftPtr, inCost, outCost)
 
 		// Per-agent accumulator.
 		if _, ok := agentAccum[agentName]; !ok {
 			agentAccum[agentName] = &accumulator{}
 		}
-		agentAccum[agentName].add(status, metricsOK, costUSD, durApiMs, inputTok, cacheCreate, cacheRead, outputTok, ttftPtr, inCost, outCost)
+		agentAccum[agentName].add(status, completionStatus, autoContinueCount, metricsOK, costUSD, durApiMs, inputTok, cacheCreate, cacheRead, outputTok, ttftPtr, inCost, outCost)
 
 		// Bucket key.
 		bk := BucketStart(startedAt, f.Bucket, loc)
@@ -455,7 +479,7 @@ func BuildAgentUsageReport(idx *index.Index, f AgentUsageFilter) (*AgentUsageRep
 		if _, ok := buckets[bk]; !ok {
 			buckets[bk] = &seriesBucket{}
 		}
-		buckets[bk].add(status, metricsOK, costUSD, durApiMs, inputTok, cacheCreate, cacheRead, outputTok, ttftPtr)
+		buckets[bk].add(status, completionStatus, metricsOK, costUSD, durApiMs, inputTok, cacheCreate, cacheRead, outputTok, ttftPtr)
 
 		if _, ok := modelBuckets[modelStr]; !ok {
 			modelBuckets[modelStr] = map[time.Time]*seriesBucket{}
@@ -463,7 +487,7 @@ func BuildAgentUsageReport(idx *index.Index, f AgentUsageFilter) (*AgentUsageRep
 		if _, ok := modelBuckets[modelStr][bk]; !ok {
 			modelBuckets[modelStr][bk] = &seriesBucket{}
 		}
-		modelBuckets[modelStr][bk].add(status, metricsOK, costUSD, durApiMs, inputTok, cacheCreate, cacheRead, outputTok, ttftPtr)
+		modelBuckets[modelStr][bk].add(status, completionStatus, metricsOK, costUSD, durApiMs, inputTok, cacheCreate, cacheRead, outputTok, ttftPtr)
 
 		if len(f.Agents) > 0 {
 			if _, ok := agentBuckets[agentName]; !ok {
@@ -472,7 +496,7 @@ func BuildAgentUsageReport(idx *index.Index, f AgentUsageFilter) (*AgentUsageRep
 			if _, ok := agentBuckets[agentName][bk]; !ok {
 				agentBuckets[agentName][bk] = &seriesBucket{}
 			}
-			agentBuckets[agentName][bk].add(status, metricsOK, costUSD, durApiMs, inputTok, cacheCreate, cacheRead, outputTok, ttftPtr)
+			agentBuckets[agentName][bk].add(status, completionStatus, metricsOK, costUSD, durApiMs, inputTok, cacheCreate, cacheRead, outputTok, ttftPtr)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -621,7 +645,9 @@ func buildQuery(f AgentUsageFilter) (string, []any) {
 	q := `SELECT run_id, agent_name, model, started_at, status,
 		         ttft_ms, total_cost_usd, duration_api_ms,
 		         input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens,
-		         COALESCE(metrics_available, 0)
+		         COALESCE(metrics_available, 0),
+		         COALESCE(completion_status, ''),
+		         COALESCE(auto_continue_count, 0)
 		  FROM agent_runs
 		  WHERE started_at BETWEEN ? AND ?
 		    AND status IN ` + statusIn + agentFilter
