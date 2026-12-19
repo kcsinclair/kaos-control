@@ -12,6 +12,8 @@ type ColKey =
   | 'model'
   | 'run_count'
   | 'success_pct'
+  | 'partial_count'
+  | 'partial_rate'
   | 'total_cost_usd'
   | 'mean_cost_usd'
   | 'total_input_cost_usd'
@@ -27,19 +29,22 @@ interface ColDef {
 }
 
 const COLS: ColDef[] = [
-  { key: 'model',                       label: 'Model' },
-  { key: 'run_count',                   label: 'Runs' },
-  { key: 'success_pct',                 label: 'Success %' },
-  { key: 'total_cost_usd',              label: 'Total cost' },
-  { key: 'mean_cost_usd',               label: 'Mean cost/run' },
-  { key: 'total_input_cost_usd',        label: 'Input cost' },
-  { key: 'total_output_cost_usd',       label: 'Output cost' },
+  { key: 'model',                         label: 'Model' },
+  { key: 'run_count',                     label: 'Runs' },
+  { key: 'success_pct',                   label: 'Success %' },
+  { key: 'partial_count',                 label: 'Partial runs' },
+  { key: 'partial_rate',                  label: 'Partial %' },
+  { key: 'total_cost_usd',                label: 'Total cost' },
+  { key: 'mean_cost_usd',                 label: 'Mean cost/run' },
+  { key: 'total_input_cost_usd',          label: 'Input cost' },
+  { key: 'total_output_cost_usd',         label: 'Output cost' },
   { key: 'mean_output_tokens_per_second', label: 'Output tokens/s' },
-  { key: 'mean_ttft_ms',               label: 'Mean TTFT' },
-  { key: 'cache_hit_ratio',            label: 'Cache hit %' },
-  { key: 'metrics_unavailable_count',  label: 'Metrics N/A' },
+  { key: 'mean_ttft_ms',                  label: 'Mean TTFT' },
+  { key: 'cache_hit_ratio',               label: 'Cache hit %' },
+  { key: 'metrics_unavailable_count',     label: 'Metrics N/A' },
 ]
 
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 const sortCol = ref<ColKey>('total_cost_usd')
 const sortDir = ref<'asc' | 'desc'>('desc')
 
@@ -52,9 +57,23 @@ function toggleSort(col: ColKey) {
   }
 }
 
+function partialPercent(row: ModelRow): number {
+  if (typeof row.partial_rate === 'number' && !Number.isNaN(row.partial_rate)) {
+    return row.partial_rate * 100
+  }
+  const count = row.partial_count ?? 0
+  return row.run_count > 0 ? (count / row.run_count) * 100 : 0
+}
+
 function rowValue(row: ModelRow, col: ColKey): number | string | null {
   if (col === 'success_pct') {
     return row.run_count > 0 ? (row.success_count / row.run_count) * 100 : null
+  }
+  if (col === 'partial_count') {
+    return row.partial_count ?? 0
+  }
+  if (col === 'partial_rate') {
+    return partialPercent(row)
   }
   if (col === 'cache_hit_ratio') {
     return row.cache_hit_ratio != null ? row.cache_hit_ratio * 100 : null
@@ -69,7 +88,14 @@ const sortedRows = computed(() => {
     if (av == null && bv == null) return 0
     if (av == null) return 1
     if (bv == null) return -1
-    const cmp = av < bv ? -1 : av > bv ? 1 : 0
+    const cmp =
+      typeof av === 'string' && typeof bv === 'string'
+        ? collator.compare(av, bv)
+        : av < bv
+          ? -1
+          : av > bv
+            ? 1
+            : 0
     return sortDir.value === 'asc' ? cmp : -cmp
   })
 })
@@ -90,6 +116,8 @@ function fmtDuration(ms: number | null): string {
 function displayValue(row: ModelRow, col: ColKey): string {
   if (col === 'model') return row.model
   if (col === 'run_count') return String(row.run_count)
+  if (col === 'partial_count') return String(row.partial_count ?? 0)
+  if (col === 'partial_rate') return `${partialPercent(row).toFixed(1)}%`
   if (col === 'metrics_unavailable_count') return String(row.metrics_unavailable_count)
   if (col === 'success_pct') {
     const v = rowValue(row, col)
@@ -129,25 +157,32 @@ function exportCsv() {
 <template>
   <div class="per-model-table">
     <div class="table-header">
-      <h2 class="table-title">Per-model summary</h2>
-      <button class="btn-secondary" @click="exportCsv">Export CSV</button>
+      <h2 id="per-model-summary-title" class="table-title">Per-model summary</h2>
+      <button type="button" class="btn-secondary" @click="exportCsv">Export CSV</button>
     </div>
-    <div class="table-scroll">
+    <div class="table-scroll" role="region" aria-labelledby="per-model-summary-title" tabindex="0">
       <table>
         <thead>
           <tr>
             <th
               v-for="col in COLS"
               :key="col.key"
+              scope="col"
               class="sortable-th"
               :class="{ 'th--active': sortCol === col.key }"
-              :aria-sort="sortCol === col.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'"
-              @click="toggleSort(col.key)"
+              :aria-sort="sortCol === col.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined"
             >
-              {{ col.label }}
-              <span v-if="sortCol === col.key" class="sort-indicator" aria-hidden="true">
-                {{ sortDir === 'asc' ? '▲' : '▼' }}
-              </span>
+              <button
+                type="button"
+                class="th-sort-btn"
+                aria-description="Sortable"
+                @click="toggleSort(col.key)"
+              >
+                <span>{{ col.label }}</span>
+                <span v-if="sortCol === col.key" class="sort-indicator" aria-hidden="true">
+                  {{ sortDir === 'asc' ? '▲' : '▼' }}
+                </span>
+              </button>
             </th>
           </tr>
         </thead>
@@ -207,17 +242,36 @@ th {
   background: var(--color-surface);
 }
 .sortable-th {
-  cursor: pointer;
+  padding: 0;
   user-select: none;
 }
-.sortable-th:hover {
+.th-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  width: 100%;
+  min-height: 28px;
+  padding: var(--space-2) var(--space-3);
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.th-sort-btn:hover {
   color: var(--color-text);
+}
+.th-sort-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
 }
 .th--active {
   color: var(--color-text);
 }
 .sort-indicator {
-  margin-left: var(--space-1);
   font-size: 10px;
 }
 td {

@@ -9,6 +9,7 @@ import * as agentsApi from '@/api/agents'
 import ReportsFilterBar from '@/components/reports/ReportsFilterBar.vue'
 import SummaryTiles from '@/components/reports/SummaryTiles.vue'
 import PerModelTable from '@/components/reports/PerModelTable.vue'
+import PerAgentTable from '@/components/reports/PerAgentTable.vue'
 import RunsOverTimeChart from '@/components/reports/charts/RunsOverTimeChart.vue'
 import OutputTokensPerSecChart from '@/components/reports/charts/OutputTokensPerSecChart.vue'
 import TtftChart from '@/components/reports/charts/TtftChart.vue'
@@ -130,7 +131,7 @@ const isEmpty = computed(
     <!-- Loading skeleton -->
     <template v-if="reportsStore.loading">
       <div class="skeleton-tiles">
-        <div v-for="i in 6" :key="i" class="skeleton-tile" />
+        <div v-for="i in 7" :key="i" class="skeleton-tile" />
       </div>
       <div class="skeleton-chart" />
       <div class="skeleton-chart" />
@@ -156,6 +157,8 @@ const isEmpty = computed(
       <CostDurationScatter :points="scatterPoints" @select="onScatterSelect" />
 
       <PerModelTable :rows="reportsStore.report.summary.per_model" />
+
+      <PerAgentTable :rows="reportsStore.report.summary.per_agent" />
     </template>
   </div>
 </template>

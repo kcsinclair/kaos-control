@@ -28,6 +28,24 @@ function successRate(s: AgentUsageSummary['overall']): string {
   if (s.run_count === 0) return '—'
   return ((s.success_count / s.run_count) * 100).toFixed(1) + '%'
 }
+
+function partialRunRate(s: AgentUsageSummary['overall']): string {
+  if (s.run_count === 0) return '—'
+  const rate =
+    typeof s.partial_rate === 'number' && !Number.isNaN(s.partial_rate)
+      ? s.partial_rate * 100
+      : ((s.partial_count ?? 0) / s.run_count) * 100
+  return rate.toFixed(1) + '%'
+}
+
+function partialRunSubtitle(s: AgentUsageSummary['overall']): string {
+  const partial = s.partial_count ?? 0
+  const autoContinued = s.auto_continued_count ?? 0
+  if (autoContinued > 0) {
+    return `${partial} partial · ${autoContinued} auto-continued`
+  }
+  return `${partial} partial`
+}
 </script>
 
 <template>
@@ -39,6 +57,11 @@ function successRate(s: AgentUsageSummary['overall']): string {
     <div class="dash-tile">
       <span class="tile-label">Success rate</span>
       <span class="tile-value">{{ successRate(summary.overall) }}</span>
+    </div>
+    <div class="dash-tile">
+      <span class="tile-label">Partial run rate</span>
+      <span class="tile-value">{{ partialRunRate(summary.overall) }}</span>
+      <span class="tile-subtitle">{{ partialRunSubtitle(summary.overall) }}</span>
     </div>
     <div class="dash-tile">
       <span class="tile-label">Total cost</span>
@@ -85,5 +108,11 @@ function successRate(s: AgentUsageSummary['overall']): string {
   font-size: var(--text-xl);
   font-weight: 700;
   color: var(--color-text);
+  font-variant-numeric: tabular-nums;
+}
+.tile-subtitle {
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
 }
 </style>
