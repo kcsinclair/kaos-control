@@ -1,7 +1,7 @@
 ---
 title: kaos-control CLI for the queue and agent runs
 type: idea
-status: approved
+status: done
 lineage: cli-queue-and-agent-runs
 created: "2026-12-16T08:30:00+10:00"
 priority: normal
