@@ -1,7 +1,7 @@
 ---
 title: "Test Plan: Agent Definition of Done"
 type: plan-test
-status: in-development
+status: approved
 lineage: agent-definition-of-done
 parent: lifecycle/requirements/agent-definition-of-done-2.md
 created: "2026-12-19T03:05:00Z"
