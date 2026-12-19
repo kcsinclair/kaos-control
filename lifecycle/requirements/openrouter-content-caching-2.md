@@ -1,7 +1,7 @@
 ---
 title: OpenRouter Content Caching for Google and Anthropic Models
 type: requirement
-status: blocked
+status: draft
 lineage: openrouter-content-caching
 created: "2026-09-04T20:15:00+10:00"
 priority: normal
@@ -244,7 +244,7 @@ ADR is required.** Evaluation against standing constraints:
 - [ ] The Web UI provider form allows enabling caching and setting TTL for OpenRouter providers.
 - [ ] All unit and integration tests pass (`go test ./... -short` and frontend test suites).
 
-## Open Questions
+## Resolved Questions
 
 1. **Upstream Model Support & Graceful Degradation:** When `X-OpenRouter-Cache: true`
    is sent for models that do not natively support caching (e.g. older open-weight
@@ -258,3 +258,5 @@ ADR is required.** Evaluation against standing constraints:
 2. **Dynamic Invalidation vs. Natural TTL:** Is an automatic cache clear desirable
    when a prompt template or agent definition in `lifecycle/config.yaml` is updated,
    or should cache invalidation remain strictly manual / TTL-based?
+
+> manual / ttl based
