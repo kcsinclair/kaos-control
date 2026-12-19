@@ -1,7 +1,7 @@
 ---
 title: "Tests — CLI Commands for Artifacts, Questions, Releases and Project Health"
 type: test
-status: in-qa
+status: approved
 lineage: cli-artifacts-and-project-tools
 parent: lifecycle/test-plans/cli-artifacts-and-project-tools-5-test.md
 created: "2026-12-19T02:54:00Z"
