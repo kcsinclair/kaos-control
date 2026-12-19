@@ -1,7 +1,7 @@
 ---
 title: Display Project Name in Browser Page Title
 type: idea
-status: draft
+status: approved
 lineage: project-name-browser-title
 created: "2026-12-20T09:52:54+10:00"
 priority: normal
