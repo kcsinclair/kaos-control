@@ -27,7 +27,7 @@ const appStore = useAppStore()
 const openQuestionsStore = useOpenQuestionsStore()
 const providerSwitchStore = useProviderSwitchStore()
 
-const AGENT_EVENTS     = new Set(['agent.started', 'agent.progress', 'agent.status', 'agent.finished', 'agent.failed', 'agent.permission', 'agent.quota_status'])
+const AGENT_EVENTS     = new Set(['agent.started', 'agent.progress', 'agent.status', 'agent.finished', 'agent.failed', 'agent.permission', 'agent.quota_status', 'agent.milestone_update'])
 const LOCK_EVENTS      = new Set(['lock.acquired', 'lock.released'])
 const SCHEDULER_EVENTS = new Set(['scheduler.job.started', 'scheduler.job.completed'])
 const PROVIDER_SWITCH_EVENTS = new Set(['provider.switched', 'provider.restored', 'provider.primary_recovered', 'config.reloaded'])

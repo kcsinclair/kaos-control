@@ -268,6 +268,7 @@ export interface AgentSummary {
   primary_provider?: string
   primary_model?: string
   is_failover?: boolean
+  mcp_allowed_tools?: string[]
 }
 
 export interface DenialRecord {
@@ -323,6 +324,28 @@ export type FailureReason =
 /** Live model-loading/generation phase surfaced by warmup WS events (local-model-operability FR-5). */
 export type WarmupState = 'model_loading' | 'warming_up' | 'generating'
 
+/** Single in-run milestone progress report submitted via MCP report_progress (mcp-interface FR-21). */
+export interface AgentMilestoneReport {
+  milestone: string
+  next?: string
+  note?: string
+  timestamp: string
+}
+
+/** Payload for the `agent.milestone_update` WS event (mirrors internal/agent.MilestoneUpdate verbatim). */
+export interface AgentMilestoneUpdatePayload {
+  run_id: string
+  agent: string
+  target_path?: string
+  milestone: string
+  next?: string
+  note?: string
+  milestones_total?: number
+  milestones_completed: string[]
+  milestones_remaining?: string[]
+  timestamp: string
+}
+
 export interface AgentRunRow {
   run_id: string
   agent_name: string
@@ -359,6 +382,12 @@ export interface AgentRunRow {
    */
   warmup_state?: WarmupState | null
   warmup_message?: string | null
+  /** Milestone & definition-of-done tracking (mcp-interface BE-1 / agent-definition-of-done). */
+  completion_status?: 'complete' | 'partial' | 'exempt' | null
+  milestones_total?: number | null
+  milestones_completed?: string[] | null
+  milestones_remaining?: string[] | null
+  milestone_reports?: AgentMilestoneReport[] | null
 }
 
 export interface ToolCallRecord {
@@ -557,6 +586,7 @@ export type WsEventType =
   | 'agent.finished'
   | 'agent.failed'
   | 'agent.permission'
+  | 'agent.milestone_update'
   | 'feed.new'
   | 'pipeline.run.started'
   | 'pipeline.step.started'
