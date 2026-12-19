@@ -31,6 +31,9 @@ func (d *ClaudeEnvDriver) Start(ctx context.Context, run Run) (Process, error) {
 		"ANTHROPIC_BASE_URL="+run.BaseURL,
 		"ANTHROPIC_AUTH_TOKEN="+run.AuthToken,
 	)
+	if mcpEnv := runMCPEnv(run); len(mcpEnv) > 0 {
+		cmd.Env = append(cmd.Env, mcpEnv...)
+	}
 
 	return startCommandProcess(ctx, cmd, run, args, "claude")
 }

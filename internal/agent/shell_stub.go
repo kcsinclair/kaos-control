@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
@@ -34,6 +35,9 @@ func (d *ShellStubDriver) Start(ctx context.Context, run Run) (Process, error) {
 	}
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = run.ProjectRoot
+	if mcpEnv := runMCPEnv(run); len(mcpEnv) > 0 {
+		cmd.Env = append(os.Environ(), mcpEnv...)
+	}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

@@ -171,6 +171,9 @@ type ToolExecutor struct {
 	// OnDenial is called for each refused bash call so the run record can carry
 	// denied_tool_calls, matching the mediated driver.
 	OnDenial func(d Decision, toolName string, toolInput map[string]any)
+	// ExtraEnv holds additional environment variables (e.g. KAOS_CONTROL_*)
+	// appended to bash subprocesses. Never log this slice.
+	ExtraEnv []string
 }
 
 // Execute parses argsJSON and invokes the named tool against the sandbox.
@@ -260,6 +263,9 @@ func (e *ToolExecutor) bash(ctx context.Context, command string) (string, error)
 
 	cmd := exec.CommandContext(cmdCtx, "sh", "-c", command)
 	cmd.Dir = e.ProjectRoot
+	if len(e.ExtraEnv) > 0 {
+		cmd.Env = append(os.Environ(), e.ExtraEnv...)
+	}
 	out, err := cmd.CombinedOutput()
 
 	text := truncateCommandOutput(string(out))

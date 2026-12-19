@@ -61,6 +61,7 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		PrimaryProvider   string            `json:"primary_provider,omitempty"`
 		PrimaryModel      string            `json:"primary_model,omitempty"`
 		IsFailover        bool              `json:"is_failover,omitempty"`
+		MCPAllowedTools   []string          `json:"mcp_allowed_tools,omitempty"`
 	}
 	var out []agentSummary
 	for _, ag := range p.Agents.Agents() {
@@ -127,6 +128,7 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 			PrimaryProvider:   ag.PrimaryProvider,
 			PrimaryModel:      ag.PrimaryModel,
 			IsFailover:        ag.PrimaryProvider != "",
+			MCPAllowedTools:   ag.MCPAllowedTools,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"agents": out})
@@ -198,10 +200,11 @@ func (s *Server) handleListAgentRuns(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"runs": []any{}})
 		return
 	}
+	agentName := r.URL.Query().Get("agent")
 	status := r.URL.Query().Get("status")
 	targetPath := r.URL.Query().Get("target_path")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	runs, err := p.Agents.ListRunsFiltered(status, targetPath, limit)
+	runs, err := p.Agents.ListRunsFiltered(agentName, status, targetPath, limit)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError("db_error", err.Error()))
 		return

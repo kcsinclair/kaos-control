@@ -15,6 +15,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/kaos-control/kaos-control/internal/config"
+	"github.com/kaos-control/kaos-control/internal/hub"
 )
 
 // TestBuildArgs_DualFlagOrder verifies that --permission-mode bypassPermissions
@@ -516,5 +519,157 @@ func TestReapAfterDrain_WarnsOnlyAfterExitWhenPipesHeldOpen(t *testing.T) {
 	if elapsed := w.Time.Sub(launchTime); elapsed < minExpected {
 		t.Errorf("WARN fired too early (%v after launch, want >= %v) — grace timer must start at process exit",
 			elapsed, minExpected)
+	}
+}
+
+// TestManager_ValidateActiveRunSecretAndReportProgress verifies BE-1:
+// - Every active run gets a per-run secret + KAOS_CONTROL_* env vars
+// - ValidateActiveRunSecret succeeds only while active with the exact secret
+// - ReportProgress persists milestones on agent_runs and broadcasts agent.milestone_update
+// - Secret is cleaned up once the run finishes and never appears in run logs
+func TestManager_ValidateActiveRunSecretAndReportProgress(t *testing.T) {
+	gateFile := filepath.Join(t.TempDir(), "release.gate")
+	envDump := filepath.Join(t.TempDir(), "env.txt")
+
+	agents := []config.AgentConfig{
+		{
+			Name:            "be-dev",
+			Roles:           []string{"backend-developer"},
+			Driver:          "shell-stub",
+			ShellCommand:    `env > ` + envDump + `; while [ ! -f ` + gateFile + ` ]; do sleep 0.02; done; printf '{"type":"result","subtype":"success","is_error":false}\n'`,
+			PromptTemplates: map[string]string{"backend-developer": "implement {target_path}"},
+			MCPAllowedTools: []string{"create_idea"},
+		},
+	}
+
+	mgr, cleanup := newMinimalManager(t, agents, 4)
+	defer cleanup()
+	mgr.SetProjectName("demo-proj")
+	mgr.ConfigureHookDriver("127.0.0.1:9600", "")
+	mgr.logsDir = t.TempDir()
+
+	// Create a backend plan artifact in mgr.root so ReportProgress computes total/remaining.
+	planRel := "lifecycle/backend-plans/demo-3-be.md"
+	planAbs := filepath.Join(mgr.root, planRel)
+	if err := os.MkdirAll(filepath.Dir(planAbs), 0o755); err != nil {
+		t.Fatalf("mkdir plan dir: %v", err)
+	}
+	planBody := "---\ntitle: Demo Plan\ntype: plan-backend\nstatus: in-development\nlineage: demo\n---\n\n## BE-1. First milestone\n\n## BE-2. Second milestone\n\n### BE-3. Third milestone\n"
+	if err := os.WriteFile(planAbs, []byte(planBody), 0o644); err != nil {
+		t.Fatalf("write plan: %v", err)
+	}
+
+	// Subscribe to Hub events to verify agent.milestone_update broadcast.
+	wsCh := make(chan []byte, 32)
+	mgr.hub.Register(wsCh)
+	defer mgr.hub.Unregister(wsCh)
+
+	runID, err := mgr.StartRun(context.Background(), "be-dev", planRel, "backend-developer", nil)
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	// Wait briefly for the subprocess to dump its environment.
+	deadline := time.Now().Add(3 * time.Second)
+	var envContent string
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(envDump); err == nil && len(b) > 0 {
+			envContent = string(b)
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if envContent == "" {
+		t.Fatal("subprocess did not dump environment in time")
+	}
+
+	envMap := map[string]string{}
+	for _, line := range strings.Split(envContent, "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["KAOS_CONTROL_RUN_ID"] != runID {
+		t.Errorf("KAOS_CONTROL_RUN_ID = %q, want %q", envMap["KAOS_CONTROL_RUN_ID"], runID)
+	}
+	if envMap["KAOS_CONTROL_PROJECT"] != "demo-proj" {
+		t.Errorf("KAOS_CONTROL_PROJECT = %q, want demo-proj", envMap["KAOS_CONTROL_PROJECT"])
+	}
+	if envMap["KAOS_CONTROL_SERVER"] != "http://127.0.0.1:9600" {
+		t.Errorf("KAOS_CONTROL_SERVER = %q, want http://127.0.0.1:9600", envMap["KAOS_CONTROL_SERVER"])
+	}
+	secret := envMap["KAOS_CONTROL_RUN_SECRET"]
+	if len(secret) != 64 {
+		t.Fatalf("KAOS_CONTROL_RUN_SECRET len = %d, want 64 hex chars", len(secret))
+	}
+
+	// ValidateActiveRunSecret: wrong secret fails, right secret succeeds.
+	if _, _, ok := mgr.ValidateActiveRunSecret(runID, "wrong-secret"); ok {
+		t.Error("ValidateActiveRunSecret accepted wrong secret")
+	}
+	row, agCfg, ok := mgr.ValidateActiveRunSecret(runID, secret)
+	if !ok || row == nil || agCfg == nil {
+		t.Fatalf("ValidateActiveRunSecret failed for valid active run: row=%v agCfg=%v ok=%v", row, agCfg, ok)
+	}
+	if row.RunID != runID || agCfg.Name != "be-dev" {
+		t.Errorf("unexpected run/agent returned: %+v / %+v", row, agCfg)
+	}
+
+	// ReportProgress persists milestone and broadcasts agent.milestone_update.
+	upd, err := mgr.ReportProgress(runID, "BE-1", "BE-2", "implemented schema")
+	if err != nil {
+		t.Fatalf("ReportProgress: %v", err)
+	}
+	if upd.MilestonesTotal != 3 {
+		t.Errorf("MilestonesTotal = %d, want 3", upd.MilestonesTotal)
+	}
+	if !slices.Equal(upd.MilestonesCompleted, []string{"BE-1"}) {
+		t.Errorf("MilestonesCompleted = %v, want [BE-1]", upd.MilestonesCompleted)
+	}
+	if !slices.Equal(upd.MilestonesRemaining, []string{"BE-2", "BE-3"}) {
+		t.Errorf("MilestonesRemaining = %v, want [BE-2 BE-3]", upd.MilestonesRemaining)
+	}
+
+	// Verify WebSocket broadcast received.
+	sawMilestoneEvent := false
+	wsDeadline := time.After(2 * time.Second)
+	for !sawMilestoneEvent {
+		select {
+		case raw := <-wsCh:
+			var evt hub.Event
+			if err := json.Unmarshal(raw, &evt); err == nil && evt.Type == "agent.milestone_update" {
+				sawMilestoneEvent = true
+			}
+		case <-wsDeadline:
+			t.Fatal("timed out waiting for agent.milestone_update WebSocket broadcast")
+		}
+	}
+
+	// Release subprocess and wait for supervisor cleanup.
+	if err := os.WriteFile(gateFile, []byte("go"), 0o644); err != nil {
+		t.Fatalf("write gate file: %v", err)
+	}
+	finishDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(finishDeadline) {
+		r, err := mgr.GetRun(runID)
+		if err == nil && r != nil && r.Status != "running" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// After finish: ValidateActiveRunSecret must return false.
+	if _, _, ok := mgr.ValidateActiveRunSecret(runID, secret); ok {
+		t.Error("ValidateActiveRunSecret returned true after run finished")
+	}
+	if _, err := mgr.ReportProgress(runID, "BE-2", "BE-3", "after finish"); err == nil {
+		t.Error("ReportProgress succeeded for finished run, expected error")
+	}
+
+	// Secret must never appear in the per-run log file.
+	if logData, err := os.ReadFile(mgr.LogPath(runID)); err == nil {
+		if strings.Contains(string(logData), secret) {
+			t.Error("KAOS_CONTROL_RUN_SECRET leaked into run log file")
+		}
 	}
 }

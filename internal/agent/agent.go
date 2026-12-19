@@ -8,12 +8,14 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,6 +119,13 @@ type Run struct {
 	// claude-env driver fields (only used when Driver == "claude-env").
 	BaseURL   string // ANTHROPIC_BASE_URL override for the subprocess
 	AuthToken string // ANTHROPIC_AUTH_TOKEN override — secret, must never be logged or echoed
+
+	// Per-run MCP identity/auth propagation (mcp-interface BE-1).
+	// RunSecret is a secret and must NEVER be logged, echoed, or written into
+	// run logs, audit payloads, or API responses.
+	RunSecret   string
+	ProjectName string
+	ServerURL   string
 	// OpenAI-compatible driver fields.
 	ProviderName      string // resolved from AgentConfig.Provider
 	MaxToolIterations int    // per-agent override; 0 = default (25)
@@ -267,7 +276,52 @@ func (d *ClaudeCodeDriver) Start(ctx context.Context, run Run) (Process, error) 
 	args := d.buildArgs(run)
 	cmd := exec.CommandContext(ctx, "claude", args...)
 	cmd.Dir = run.ProjectRoot
+	if mcpEnv := runMCPEnv(run); len(mcpEnv) > 0 {
+		cmd.Env = append(os.Environ(), mcpEnv...)
+	}
 	return startCommandProcess(ctx, cmd, run, args, "claude")
+}
+
+// runMCPEnv constructs the KAOS_CONTROL_* environment variables injected into
+// every spawned agent subprocess so `kaos-control mcp` authenticates as the
+// active run automatically. Never log the returned slice (contains RunSecret).
+func runMCPEnv(run Run) []string {
+	var env []string
+	if run.RunID != "" {
+		env = append(env, "KAOS_CONTROL_RUN_ID="+run.RunID)
+	}
+	if run.RunSecret != "" {
+		env = append(env, "KAOS_CONTROL_RUN_SECRET="+run.RunSecret)
+	}
+	if run.ProjectName != "" {
+		env = append(env, "KAOS_CONTROL_PROJECT="+run.ProjectName)
+	}
+	if run.ServerURL != "" {
+		env = append(env, "KAOS_CONTROL_SERVER="+run.ServerURL)
+	}
+	return env
+}
+
+// loopbackServerURL converts a server listen address (e.g. ":8080",
+// "0.0.0.0:9600", "127.0.0.1:9600", or "http://127.0.0.1:9600") into a
+// loopback HTTP URL suitable for KAOS_CONTROL_SERVER.
+func loopbackServerURL(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return ""
+	}
+	if strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://") {
+		return addr
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err == nil {
+		switch host {
+		case "", "0.0.0.0", "::":
+			host = "127.0.0.1"
+		}
+		return "http://" + net.JoinHostPort(host, port)
+	}
+	return "http://" + addr
 }
 
 // writeRunLogHeader writes the canonical per-run log header — agent, role,
@@ -559,6 +613,10 @@ type Manager struct {
 	wf      WorkflowEngine // may be nil; used for type-aware transition validation
 	root    string
 	logsDir string // per-run log files go in <logsDir>/<run_id>.log
+
+	// MCP in-run environment metadata (guarded by mu).
+	hookServerAddr string
+	projectName    string
 
 	// providers is the app-level list of registered LLM providers, used by
 	// the model-availability preflight (local-model-operability FR-2) to
@@ -890,6 +948,18 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 	}
 
 	runID := randomHex(8)
+	runSecret, err := GenerateRunSecret()
+	if err != nil {
+		<-m.sem
+		return "", fmt.Errorf("generating run secret: %w", err)
+	}
+	m.StoreRunSecret(runID, runSecret)
+
+	m.mu.Lock()
+	projectName := m.projectName
+	serverURL := loopbackServerURL(m.hookServerAddr)
+	m.mu.Unlock()
+
 	identity := ag.GitIdentity
 	if identity.Name == "" {
 		identity.Name = agentName
@@ -925,6 +995,9 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 		ShellCommand:        ag.ShellCommand,
 		BaseURL:             ag.BaseURL,
 		AuthToken:           ag.AuthToken,
+		RunSecret:           runSecret,
+		ProjectName:         projectName,
+		ServerURL:           serverURL,
 		ModelLoadingTimeout: m.modelLoadingTimeout,
 		BashAllowlist:       ag.BashAllowlist,
 		BashDenylist:        mergeDenylist(ag.BashDenylist),
@@ -961,6 +1034,7 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 
 	// Acquire lineage lock.
 	if _, err := m.locks.Acquire(lineage, runID, "agent"); err != nil {
+		m.cleanupRunState(runID)
 		<-m.sem
 		return "", fmt.Errorf("acquiring lock: %w", err)
 	}
@@ -978,6 +1052,7 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 		Provider:   run.ProviderName,
 	}
 	if err := m.idx.InsertAgentRun(runRow); err != nil {
+		m.cleanupRunState(runID)
 		_ = m.locks.Release(lineage)
 		<-m.sem
 		return "", fmt.Errorf("inserting run record: %w", err)
@@ -996,6 +1071,7 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 		// engine rather than bypassing it with the raw setArtifactStatus call.
 		if targetArtifactType == "test" && ag.ActiveStatus == "in-qa" {
 			if m.wf != nil && !m.wf.CanTransition(prevStatus, "in-qa", ag.Roles, "test") {
+				m.cleanupRunState(runID)
 				_ = m.locks.Release(lineage)
 				<-m.sem
 				finishedAt := time.Now()
@@ -1045,9 +1121,20 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 	} else {
 		runCtx, cancel = context.WithCancel(context.Background())
 	}
+	// Register the active run before drv.Start so fast subprocesses that
+	// immediately authenticate via MCP see the run as active without racing.
+	ar := &activeRun{cancel: cancel}
+	m.mu.Lock()
+	m.active[runID] = ar
+	m.mu.Unlock()
+
 	proc, err := drv.Start(runCtx, run)
 	if err != nil {
 		cancel()
+		m.mu.Lock()
+		delete(m.active, runID)
+		m.mu.Unlock()
+		m.cleanupRunState(runID)
 		_ = m.locks.Release(lineage)
 		<-m.sem
 		finishedAt := time.Now()
@@ -1066,7 +1153,7 @@ func (m *Manager) StartRun(ctx context.Context, agentName, targetPath, role stri
 	}
 
 	m.mu.Lock()
-	m.active[runID] = &activeRun{proc: proc, cancel: cancel}
+	ar.proc = proc
 	m.mu.Unlock()
 
 	m.hub.Broadcast(hub.Event{
@@ -2093,8 +2180,12 @@ func (m *Manager) killAndFail(
 func (m *Manager) Kill(runID string) error {
 	m.mu.Lock()
 	ar, ok := m.active[runID]
+	var proc Process
+	var cancel context.CancelFunc
 	if ok {
 		ar.userKilled = true
+		proc = ar.proc
+		cancel = ar.cancel
 	}
 	m.mu.Unlock()
 	if !ok {
@@ -2105,10 +2196,14 @@ func (m *Manager) Kill(runID string) error {
 	// straight into SIGKILL before SIGTERM has a chance to run.
 	// For non-CLI processes (e.g. HTTP streaming drivers or stub/test processes
 	// driven by context cancellation), cancel runCtx as well.
-	if unwrapCLIProcess(ar.proc) == nil {
-		ar.cancel()
+	if proc == nil || unwrapCLIProcess(proc) == nil {
+		if cancel != nil {
+			cancel()
+		}
 	}
-	m.killer.Kill(ar.proc)
+	if proc != nil {
+		m.killer.Kill(proc)
+	}
 	return nil
 }
 
@@ -2127,10 +2222,10 @@ func (m *Manager) ListRunsByTargetPath(targetPath string) ([]*index.AgentRunRow,
 	return m.idx.ListAgentRunsByTargetPath(targetPath)
 }
 
-// ListRunsFiltered returns run records matching the optional status, targetPath,
-// and limit filters, newest first.
-func (m *Manager) ListRunsFiltered(status, targetPath string, limit int) ([]*index.AgentRunRow, error) {
-	return m.idx.ListAgentRunsFiltered(status, targetPath, limit)
+// ListRunsFiltered returns run records matching the optional agentName,
+// status, targetPath, and limit filters, newest first.
+func (m *Manager) ListRunsFiltered(agentName, status, targetPath string, limit int) ([]*index.AgentRunRow, error) {
+	return m.idx.ListAgentRunsFiltered(agentName, status, targetPath, limit)
 }
 
 func (m *Manager) getProc(runID string) Process {
@@ -2142,8 +2237,9 @@ func (m *Manager) getProc(runID string) Process {
 	return nil
 }
 
-// StoreRunSecret records the per-run secret generated by the claude-mediated
-// driver so the permission endpoint can validate incoming requests.
+// StoreRunSecret records the per-run secret generated for an active run so
+// both the claude-mediated hook endpoint and the MCP server can validate
+// incoming requests.
 func (m *Manager) StoreRunSecret(runID, secret string) {
 	m.mu.Lock()
 	m.runSecrets[runID] = secret
@@ -2158,12 +2254,178 @@ func (m *Manager) StoreRunPolicy(runID string, cfg *PolicyConfig) {
 }
 
 // ValidateRunSecret reports whether secret matches the stored per-run secret
-// for runID. Returns false if the run is unknown.
+// for runID using constant-time comparison. Returns false if the run is unknown.
 func (m *Manager) ValidateRunSecret(runID, secret string) bool {
+	if runID == "" || secret == "" {
+		return false
+	}
 	m.mu.Lock()
 	stored, ok := m.runSecrets[runID]
 	m.mu.Unlock()
-	return ok && stored != "" && stored == secret
+	return ok && stored != "" && subtle.ConstantTimeCompare([]byte(stored), []byte(secret)) == 1
+}
+
+// ValidateActiveRunSecret verifies that runID is currently active and that
+// secret matches the run's per-run secret using constant-time comparison.
+// Returns the live run record and agent configuration when valid.
+func (m *Manager) ValidateActiveRunSecret(runID, secret string) (*index.AgentRunRow, *config.AgentConfig, bool) {
+	if runID == "" || secret == "" {
+		return nil, nil, false
+	}
+	m.mu.Lock()
+	_, isActive := m.active[runID]
+	stored, hasSecret := m.runSecrets[runID]
+	m.mu.Unlock()
+	if !isActive || !hasSecret || stored == "" {
+		return nil, nil, false
+	}
+	if subtle.ConstantTimeCompare([]byte(stored), []byte(secret)) != 1 {
+		return nil, nil, false
+	}
+	row, err := m.idx.GetAgentRun(runID)
+	if err != nil || row == nil {
+		return nil, nil, false
+	}
+	agCfg, ok := m.GetAgent(row.AgentName)
+	if !ok {
+		return nil, nil, false
+	}
+	return row, agCfg, true
+}
+
+// MilestoneUpdate is the structured payload returned by ReportProgress and
+// broadcast as the `agent.milestone_update` WebSocket event (FR-21).
+type MilestoneUpdate struct {
+	RunID               string   `json:"run_id"`
+	Agent               string   `json:"agent"`
+	TargetPath          string   `json:"target_path"`
+	Milestone           string   `json:"milestone"`
+	Next                string   `json:"next,omitempty"`
+	Note                string   `json:"note,omitempty"`
+	MilestonesTotal     int      `json:"milestones_total"`
+	MilestonesCompleted []string `json:"milestones_completed"`
+	MilestonesRemaining []string `json:"milestones_remaining"`
+	Timestamp           string   `json:"timestamp"`
+}
+
+var planMilestoneHeadingRe = regexp.MustCompile(`(?m)^#{2,3}\s+(BE-\d+|FE-\d+|TEST-\d+|M\d+)[.:]?\s+`)
+
+// parsePlanMilestones reads a target plan artifact safely through the sandbox
+// and extracts ordered, deduplicated milestone IDs (e.g. BE-1, FE-2, TEST-1, M1).
+func (m *Manager) parsePlanMilestones(targetPath string) []string {
+	if targetPath == "" || m.root == "" {
+		return nil
+	}
+	absPath, err := sandbox.Resolve(m.root, targetPath)
+	if err != nil {
+		return nil
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return nil
+	}
+	matches := planMilestoneHeadingRe.FindAllSubmatch(data, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(matches))
+	out := make([]string, 0, len(matches))
+	for _, sub := range matches {
+		if len(sub) < 2 {
+			continue
+		}
+		id := string(sub[1])
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// ReportProgress records a milestone completion reported by an active agent
+// run via MCP (FR-21), persists it to agent_runs, and broadcasts an
+// `agent.milestone_update` WebSocket event.
+func (m *Manager) ReportProgress(runID, milestone, next, note string) (*MilestoneUpdate, error) {
+	milestone = strings.TrimSpace(milestone)
+	if runID == "" {
+		return nil, fmt.Errorf("run_id is required")
+	}
+	if milestone == "" {
+		return nil, fmt.Errorf("milestone is required")
+	}
+
+	m.mu.Lock()
+	_, isActive := m.active[runID]
+	m.mu.Unlock()
+	if !isActive {
+		return nil, fmt.Errorf("run %q is not active", runID)
+	}
+
+	row, err := m.idx.GetAgentRun(runID)
+	if err != nil {
+		return nil, fmt.Errorf("loading run %q: %w", runID, err)
+	}
+	if row == nil {
+		return nil, fmt.Errorf("run %q not found", runID)
+	}
+
+	allMilestones := m.parsePlanMilestones(row.TargetPath)
+	completedSet := make(map[string]bool, len(row.MilestonesCompleted)+1)
+	for _, c := range row.MilestonesCompleted {
+		completedSet[c] = true
+	}
+	completedSet[milestone] = true
+
+	remaining := make([]string, 0, len(allMilestones))
+	for _, id := range allMilestones {
+		if !completedSet[id] {
+			remaining = append(remaining, id)
+		}
+	}
+
+	updated, err := m.idx.RecordRunMilestone(runID, milestone, next, note, len(allMilestones), remaining)
+	if err != nil {
+		return nil, err
+	}
+
+	completedOut := updated.MilestonesCompleted
+	if completedOut == nil {
+		completedOut = []string{}
+	}
+	remainingOut := updated.MilestonesRemaining
+	if remainingOut == nil {
+		remainingOut = []string{}
+	}
+	total := len(allMilestones)
+	if updated.MilestonesTotal != nil {
+		total = *updated.MilestonesTotal
+	}
+	ts := time.Now().UTC().Format(time.RFC3339)
+	if len(updated.MilestoneReports) > 0 {
+		ts = updated.MilestoneReports[len(updated.MilestoneReports)-1].Timestamp
+	}
+
+	update := &MilestoneUpdate{
+		RunID:               runID,
+		Agent:               updated.AgentName,
+		TargetPath:          updated.TargetPath,
+		Milestone:           milestone,
+		Next:                next,
+		Note:                note,
+		MilestonesTotal:     total,
+		MilestonesCompleted: completedOut,
+		MilestonesRemaining: remainingOut,
+		Timestamp:           ts,
+	}
+
+	if m.hub != nil {
+		m.hub.Broadcast(hub.Event{
+			Type:    "agent.milestone_update",
+			Payload: update,
+		})
+	}
+	return update, nil
 }
 
 // PolicyForRun returns the PolicyConfig for the given run, or an error if the
@@ -2427,16 +2689,28 @@ func cmpSemver(a, b [3]int) int {
 }
 
 // ConfigureHookDriver sets the ServerAddr and BinaryPath on the
-// ClaudeHooksDriver registered under the "claude-mediated" key. Must be called
-// before any claude-mediated runs are started. Typically invoked after New()
-// once the HTTP server's listen address is known.
+// ClaudeHooksDriver registered under the "claude-mediated" key, and records
+// serverAddr on the Manager so spawned agents receive KAOS_CONTROL_SERVER.
+// Must be called before runs are started. Typically invoked after New() once
+// the HTTP server's listen address is known.
 func (m *Manager) ConfigureHookDriver(serverAddr, binaryPath string) {
+	m.mu.Lock()
+	m.hookServerAddr = serverAddr
+	m.mu.Unlock()
 	if drv, ok := m.drivers["claude-mediated"]; ok {
 		if hd, ok := drv.(*ClaudeHooksDriver); ok {
 			hd.ServerAddr = serverAddr
 			hd.BinaryPath = binaryPath
 		}
 	}
+}
+
+// SetProjectName records the registered project name on the Manager so
+// spawned agent processes receive KAOS_CONTROL_PROJECT in their environment.
+func (m *Manager) SetProjectName(name string) {
+	m.mu.Lock()
+	m.projectName = name
+	m.mu.Unlock()
 }
 
 // RateLimitKind classifies the underlying transient-error event so the

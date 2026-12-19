@@ -233,6 +233,7 @@ func Open(entry *config.ProjectEntry, dbDir string, opts OpenOptions) (*Project,
 		runsLogDir := filepath.Join(dbDir, entry.Name, "runs")
 		providers := opts.Providers
 		agentMgr = agent.New(cfg.Agents, maxConcurrent, idx, gitRepo, h, locks, wf, entry.Path, runsLogDir, providers, opts.AgentCfg)
+		agentMgr.SetProjectName(entry.Name)
 		if opts.HookServerAddr != "" {
 			agentMgr.ConfigureHookDriver(opts.HookServerAddr, opts.HookBinaryPath)
 		}

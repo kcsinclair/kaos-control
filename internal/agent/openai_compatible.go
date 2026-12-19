@@ -223,6 +223,7 @@ func (d *OpenAICompatibleDriver) Start(ctx context.Context, run Run) (Process, e
 	executor := &ToolExecutor{
 		ProjectRoot:  run.ProjectRoot,
 		AllowedPaths: run.AllowedPaths,
+		ExtraEnv:     runMCPEnv(run),
 	}
 	// Same PolicyConfig/Evaluate path claude-mediated uses, so there is one
 	// shell policy implementation rather than two. Left nil when bash is not
@@ -239,7 +240,10 @@ func (d *OpenAICompatibleDriver) Start(ctx context.Context, run Run) (Process, e
 
 	mask := func(s string) string {
 		if prov.APIKey != "" {
-			return strings.ReplaceAll(s, prov.APIKey, "***")
+			s = strings.ReplaceAll(s, prov.APIKey, "***")
+		}
+		if run.RunSecret != "" {
+			s = strings.ReplaceAll(s, run.RunSecret, "***")
 		}
 		return s
 	}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
@@ -60,6 +61,9 @@ func (d *GeminiCliDriver) Start(ctx context.Context, run Run) (Process, error) {
 	args := d.buildArgs(run)
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Dir = run.ProjectRoot
+	if mcpEnv := runMCPEnv(run); len(mcpEnv) > 0 {
+		cmd.Env = append(os.Environ(), mcpEnv...)
+	}
 
 	stdout, stderr, closeChildEnds, closeAllPipes, err := attachPipes(cmd)
 	if err != nil {

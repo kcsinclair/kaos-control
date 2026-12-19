@@ -41,10 +41,16 @@ func (d *ClaudeHooksDriver) Start(ctx context.Context, run Run) (Process, error)
 		}
 	}
 
-	// 1. Generate per-run secret.
-	secret, err := GenerateRunSecret()
-	if err != nil {
-		return nil, fmt.Errorf("generating run secret: %w", err)
+	// 1. Reuse the Manager-generated per-run secret when present so both the
+	// PreToolUse hook and MCP share one secret; generate one if called directly.
+	secret := run.RunSecret
+	if secret == "" {
+		var err error
+		secret, err = GenerateRunSecret()
+		if err != nil {
+			return nil, fmt.Errorf("generating run secret: %w", err)
+		}
+		run.RunSecret = secret
 	}
 
 	// 2. Store secret in Manager via callback.
@@ -66,8 +72,10 @@ func (d *ClaudeHooksDriver) Start(ctx context.Context, run Run) (Process, error)
 	cmd := exec.CommandContext(ctx, "claude", args...)
 	cmd.Dir = run.ProjectRoot
 
-	// Inherit parent environment, then inject the secret (FR5).
-	cmd.Env = append(os.Environ(), "KC_HOOK_SECRET="+secret)
+	// Inherit parent environment, then inject the hook and MCP run secrets (FR5).
+	env := append(os.Environ(), "KC_HOOK_SECRET="+secret)
+	env = append(env, runMCPEnv(run)...)
+	cmd.Env = env
 
 	slog.Debug("agent: starting claude-mediated", "run_id", run.RunID, "settings", settingsPath, "server", d.ServerAddr)
 

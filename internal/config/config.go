@@ -670,6 +670,11 @@ type AgentConfig struct {
 	FallbackModel    string `yaml:"fallback_model,omitempty" json:"fallback_model,omitempty"`
 	PrimaryProvider  string `yaml:"primary_provider,omitempty" json:"primary_provider,omitempty"`
 	PrimaryModel     string `yaml:"primary_model,omitempty" json:"primary_model,omitempty"`
+
+	// MCPAllowedTools explicitly authorizes this agent to invoke restricted
+	// MCP tools beyond the FR-23 default set (e.g. "set_status:approved",
+	// "queue_work", "create_idea").
+	MCPAllowedTools []string `yaml:"mcp_allowed_tools,omitempty" json:"mcp_allowed_tools,omitempty"`
 }
 
 // agentConfigRaw is used internally to unmarshal AgentConfig and accept both
@@ -703,6 +708,7 @@ type agentConfigRaw struct {
 	FallbackModel      string            `yaml:"fallback_model,omitempty" json:"fallback_model,omitempty"`
 	PrimaryProvider    string            `yaml:"primary_provider,omitempty" json:"primary_provider,omitempty"`
 	PrimaryModel       string            `yaml:"primary_model,omitempty" json:"primary_model,omitempty"`
+	MCPAllowedTools    []string          `yaml:"mcp_allowed_tools,omitempty" json:"mcp_allowed_tools,omitempty"`
 }
 
 // UnmarshalYAML implements yaml.Unmarshaler so that AgentConfig accepts both
@@ -739,6 +745,7 @@ func (a *AgentConfig) UnmarshalYAML(value *yaml.Node) error {
 	a.FallbackModel = raw.FallbackModel
 	a.PrimaryProvider = raw.PrimaryProvider
 	a.PrimaryModel = raw.PrimaryModel
+	a.MCPAllowedTools = raw.MCPAllowedTools
 
 	// Merge "role" and "roles" entries, preserving order and deduplicating.
 	seen := make(map[string]bool)

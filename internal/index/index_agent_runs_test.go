@@ -203,3 +203,200 @@ func TestAgentRun_DriverProviderImmutable(t *testing.T) {
 		t.Errorf("status: got %q, want done", row.Status)
 	}
 }
+
+// TestAgentRunsTable_HasMilestoneColumns verifies that all 5 BE-1 milestone
+// columns exist on agent_runs and default to NULL on legacy rows.
+func TestAgentRunsTable_HasMilestoneColumns(t *testing.T) {
+	idx := openTestIndex(t)
+
+	rows, err := idx.db.Query(`PRAGMA table_info(agent_runs)`)
+	if err != nil {
+		t.Fatalf("PRAGMA table_info: %v", err)
+	}
+	defer rows.Close()
+
+	found := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			t.Fatalf("scanning table_info row: %v", err)
+		}
+		found[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterating table_info rows: %v", err)
+	}
+
+	for _, col := range []string{
+		"completion_status",
+		"milestones_total",
+		"milestones_completed",
+		"milestones_remaining",
+		"milestone_reports_json",
+	} {
+		if !found[col] {
+			t.Errorf("agent_runs missing %q column", col)
+		}
+	}
+
+	if err := idx.InsertAgentRun(&AgentRunRow{
+		RunID: "legacy-null-run", AgentName: "backend-developer", Role: "backend-developer",
+		TargetPath: "lifecycle/backend-plans/plan.md", StartedAt: time.Now(), Status: "running",
+	}); err != nil {
+		t.Fatalf("InsertAgentRun: %v", err)
+	}
+	got, err := idx.GetAgentRun("legacy-null-run")
+	if err != nil {
+		t.Fatalf("GetAgentRun: %v", err)
+	}
+	if got.CompletionStatus != nil || got.MilestonesTotal != nil || len(got.MilestonesCompleted) != 0 || len(got.MilestonesRemaining) != 0 || len(got.MilestoneReports) != 0 {
+		t.Errorf("expected nil/empty milestone fields on new row, got %+v", got)
+	}
+}
+
+// TestRecordRunMilestone_IdempotentAndSurvivesReopen verifies milestone
+// persistence, deduplication of completed milestones, preservation across
+// UpdateAgentRun, and survival across DB reopen.
+func TestRecordRunMilestone_IdempotentAndSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := dir + "/milestones.db"
+
+	idx, err := Open(dbPath, dir, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := idx.InsertAgentRun(&AgentRunRow{
+		RunID: "ms-run-1", AgentName: "backend-developer", Role: "backend-developer",
+		TargetPath: "lifecycle/backend-plans/mcp-interface-3-be.md", StartedAt: time.Now(), Status: "running",
+	}); err != nil {
+		t.Fatalf("InsertAgentRun: %v", err)
+	}
+
+	row, err := idx.RecordRunMilestone("ms-run-1", "BE-1", "BE-2", "schema ready", 3, []string{"BE-2", "BE-3"})
+	if err != nil {
+		t.Fatalf("RecordRunMilestone(BE-1): %v", err)
+	}
+	if row.MilestonesTotal == nil || *row.MilestonesTotal != 3 {
+		t.Fatalf("MilestonesTotal = %v, want 3", row.MilestonesTotal)
+	}
+	if len(row.MilestonesCompleted) != 1 || row.MilestonesCompleted[0] != "BE-1" {
+		t.Fatalf("MilestonesCompleted = %v, want [BE-1]", row.MilestonesCompleted)
+	}
+	if len(row.MilestonesRemaining) != 2 || row.MilestonesRemaining[0] != "BE-2" || row.MilestonesRemaining[1] != "BE-3" {
+		t.Fatalf("MilestonesRemaining = %v, want [BE-2 BE-3]", row.MilestonesRemaining)
+	}
+	if len(row.MilestoneReports) != 1 || row.MilestoneReports[0].Milestone != "BE-1" || row.MilestoneReports[0].Next != "BE-2" {
+		t.Fatalf("MilestoneReports = %+v", row.MilestoneReports)
+	}
+
+	// Duplicate BE-1 report must not duplicate milestones_completed.
+	row, err = idx.RecordRunMilestone("ms-run-1", "BE-1", "BE-2", "re-verified", 3, []string{"BE-2", "BE-3"})
+	if err != nil {
+		t.Fatalf("RecordRunMilestone(BE-1 dup): %v", err)
+	}
+	if len(row.MilestonesCompleted) != 1 || row.MilestonesCompleted[0] != "BE-1" {
+		t.Fatalf("MilestonesCompleted after dup = %v, want [BE-1]", row.MilestonesCompleted)
+	}
+	if len(row.MilestoneReports) != 2 {
+		t.Fatalf("MilestoneReports len = %d, want 2", len(row.MilestoneReports))
+	}
+
+	// Second milestone BE-2.
+	row, err = idx.RecordRunMilestone("ms-run-1", "BE-2", "BE-3", "core mcp", 3, []string{"BE-3"})
+	if err != nil {
+		t.Fatalf("RecordRunMilestone(BE-2): %v", err)
+	}
+	if len(row.MilestonesCompleted) != 2 || row.MilestonesCompleted[0] != "BE-1" || row.MilestonesCompleted[1] != "BE-2" {
+		t.Fatalf("MilestonesCompleted = %v, want [BE-1 BE-2]", row.MilestonesCompleted)
+	}
+	if len(row.MilestonesRemaining) != 1 || row.MilestonesRemaining[0] != "BE-3" {
+		t.Fatalf("MilestonesRemaining = %v, want [BE-3]", row.MilestonesRemaining)
+	}
+
+	// UpdateAgentRun with nil milestone fields must NOT clobber persisted milestones.
+	fin := time.Now()
+	if err := idx.UpdateAgentRun(&AgentRunRow{
+		RunID: "ms-run-1", Status: "done", FinishedAt: &fin,
+	}); err != nil {
+		t.Fatalf("UpdateAgentRun: %v", err)
+	}
+	if err := idx.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	idx2, err := Open(dbPath, dir, nil)
+	if err != nil {
+		t.Fatalf("Open (reopen): %v", err)
+	}
+	t.Cleanup(func() { idx2.Close() })
+
+	reopened, err := idx2.GetAgentRun("ms-run-1")
+	if err != nil || reopened == nil {
+		t.Fatalf("GetAgentRun after reopen: row=%v err=%v", reopened, err)
+	}
+	if reopened.MilestonesTotal == nil || *reopened.MilestonesTotal != 3 {
+		t.Errorf("reopened MilestonesTotal = %v, want 3", reopened.MilestonesTotal)
+	}
+	if len(reopened.MilestonesCompleted) != 2 || reopened.MilestonesCompleted[0] != "BE-1" || reopened.MilestonesCompleted[1] != "BE-2" {
+		t.Errorf("reopened MilestonesCompleted = %v, want [BE-1 BE-2]", reopened.MilestonesCompleted)
+	}
+	if len(reopened.MilestonesRemaining) != 1 || reopened.MilestonesRemaining[0] != "BE-3" {
+		t.Errorf("reopened MilestonesRemaining = %v, want [BE-3]", reopened.MilestonesRemaining)
+	}
+	if len(reopened.MilestoneReports) != 3 {
+		t.Errorf("reopened MilestoneReports len = %d, want 3", len(reopened.MilestoneReports))
+	}
+}
+
+// TestListAgentRunsFiltered verifies optional agent_name, status, target_path,
+// and limit filters, descending started_at order, and non-nil empty slice.
+func TestListAgentRunsFiltered(t *testing.T) {
+	idx := openTestIndex(t)
+	base := time.Now().Add(-10 * time.Minute)
+
+	seed := []*AgentRunRow{
+		{RunID: "r1", AgentName: "backend-developer", Role: "backend-developer", TargetPath: "lifecycle/backend-plans/a.md", StartedAt: base, Status: "done"},
+		{RunID: "r2", AgentName: "frontend-developer", Role: "frontend-developer", TargetPath: "lifecycle/frontend-plans/a.md", StartedAt: base.Add(1 * time.Minute), Status: "failed"},
+		{RunID: "r3", AgentName: "backend-developer", Role: "backend-developer", TargetPath: "lifecycle/backend-plans/b.md", StartedAt: base.Add(2 * time.Minute), Status: "running"},
+	}
+	for _, r := range seed {
+		if err := idx.InsertAgentRun(r); err != nil {
+			t.Fatalf("InsertAgentRun(%s): %v", r.RunID, err)
+		}
+	}
+
+	byAgent, err := idx.ListAgentRunsFiltered("backend-developer", "", "", 0)
+	if err != nil {
+		t.Fatalf("ListAgentRunsFiltered(agent): %v", err)
+	}
+	if len(byAgent) != 2 || byAgent[0].RunID != "r3" || byAgent[1].RunID != "r1" {
+		t.Errorf("byAgent = %+v, want [r3 r1]", byAgent)
+	}
+
+	byAgentAndStatus, err := idx.ListAgentRunsFiltered("backend-developer", "done", "", 0)
+	if err != nil {
+		t.Fatalf("ListAgentRunsFiltered(agent+status): %v", err)
+	}
+	if len(byAgentAndStatus) != 1 || byAgentAndStatus[0].RunID != "r1" {
+		t.Errorf("byAgentAndStatus = %+v, want [r1]", byAgentAndStatus)
+	}
+
+	limited, err := idx.ListAgentRunsFiltered("", "", "", 2)
+	if err != nil {
+		t.Fatalf("ListAgentRunsFiltered(limit): %v", err)
+	}
+	if len(limited) != 2 || limited[0].RunID != "r3" || limited[1].RunID != "r2" {
+		t.Errorf("limited = %+v, want [r3 r2]", limited)
+	}
+
+	empty, err := idx.ListAgentRunsFiltered("no-such-agent", "", "", 10)
+	if err != nil {
+		t.Fatalf("ListAgentRunsFiltered(empty): %v", err)
+	}
+	if empty == nil || len(empty) != 0 {
+		t.Errorf("empty = %#v, want non-nil empty slice", empty)
+	}
+}

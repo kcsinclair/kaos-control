@@ -1290,6 +1290,15 @@ func (idx *Index) ActiveAgentStatusByTargetPath() (map[string]string, error) {
 // ErrLocked is returned when a lineage lock is already held.
 var ErrLocked = fmt.Errorf("lineage already locked")
 
+// MilestoneReport records a single in-run progress report submitted via
+// report_progress (mcp-interface FR-21).
+type MilestoneReport struct {
+	Milestone string `json:"milestone"`
+	Next      string `json:"next,omitempty"`
+	Note      string `json:"note,omitempty"`
+	Timestamp string `json:"timestamp"`
+}
+
 // AgentRunRow is a record in the agent_runs table.
 type AgentRunRow struct {
 	RunID             string     `json:"run_id"`
@@ -1342,6 +1351,14 @@ type AgentRunRow struct {
 	// failure (e.g. the classified error message, a stderr excerpt).
 	// Empty when FailureReason is unset (local-model-operability FR-3).
 	ErrorDetails map[string]any `json:"error_details,omitempty"`
+
+	// Milestone & definition-of-done tracking (mcp-interface BE-1 /
+	// agent-definition-of-done). All nullable so legacy rows remain valid.
+	CompletionStatus    *string           `json:"completion_status,omitempty"`
+	MilestonesTotal     *int              `json:"milestones_total,omitempty"`
+	MilestonesCompleted []string          `json:"milestones_completed,omitempty"`
+	MilestonesRemaining []string          `json:"milestones_remaining,omitempty"`
+	MilestoneReports    []MilestoneReport `json:"milestone_reports,omitempty"`
 }
 
 // LockRow is a record in the lineage_locks table.
@@ -1367,6 +1384,8 @@ func (idx *Index) InsertAgentRun(r *AgentRunRow) error {
 }
 
 // UpdateAgentRun updates the mutable fields of an existing run record.
+// Milestone/completion fields are preserved when nil on r so live
+// RecordRunMilestone writes are not overwritten when a run completes.
 func (idx *Index) UpdateAgentRun(r *AgentRunRow) error {
 	produced, _ := json.Marshal(r.ArtifactsProduced)
 	denied, _ := json.Marshal(r.DeniedToolCalls)
@@ -1384,20 +1403,147 @@ func (idx *Index) UpdateAgentRun(r *AgentRunRow) error {
 		b, _ := json.Marshal(r.ErrorDetails)
 		errorDetails = string(b)
 	}
+	var milestonesCompleted, milestonesRemaining, milestoneReports string
+	if r.MilestonesCompleted != nil {
+		b, _ := json.Marshal(r.MilestonesCompleted)
+		milestonesCompleted = string(b)
+	}
+	if r.MilestonesRemaining != nil {
+		b, _ := json.Marshal(r.MilestonesRemaining)
+		milestonesRemaining = string(b)
+	}
+	if r.MilestoneReports != nil {
+		b, _ := json.Marshal(r.MilestoneReports)
+		milestoneReports = string(b)
+	}
 	_, err := idx.db.Exec(
-		`UPDATE agent_runs SET status=?, finished_at=?, exit_code=?, stderr_tail=?, artifacts_produced_json=?, denied_tool_calls_json=?, failure_reason=?, remediation_json=NULLIF(?, ''), error_details_json=NULLIF(?, '')
+		`UPDATE agent_runs SET status=?, finished_at=?, exit_code=?, stderr_tail=?, artifacts_produced_json=?, denied_tool_calls_json=?, failure_reason=?, remediation_json=NULLIF(?, ''), error_details_json=NULLIF(?, ''),
+		        completion_status=COALESCE(?, completion_status),
+		        milestones_total=COALESCE(?, milestones_total),
+		        milestones_completed=COALESCE(NULLIF(?, ''), milestones_completed),
+		        milestones_remaining=COALESCE(NULLIF(?, ''), milestones_remaining),
+		        milestone_reports_json=COALESCE(NULLIF(?, ''), milestone_reports_json)
 		 WHERE run_id=?`,
-		r.Status, finishedAt, r.ExitCode, r.StderrTail, string(produced), string(denied), r.FailureReason, remediation, errorDetails, r.RunID,
+		r.Status, finishedAt, r.ExitCode, r.StderrTail, string(produced), string(denied), r.FailureReason, remediation, errorDetails,
+		r.CompletionStatus, r.MilestonesTotal, milestonesCompleted, milestonesRemaining, milestoneReports, r.RunID,
 	)
 	return err
 }
 
+// RecordRunMilestone atomically appends milestone to milestones_completed
+// (deduplicated, preserving order), updates milestones_total and
+// milestones_remaining, appends a MilestoneReport entry with an RFC3339 UTC
+// timestamp, and returns the updated AgentRunRow.
+func (idx *Index) RecordRunMilestone(runID, milestone, next, note string, total int, remaining []string) (*AgentRunRow, error) {
+	tx, err := idx.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curTotal sql.NullInt64
+	var curCompletedJSON, curRemainingJSON, curReportsJSON sql.NullString
+	err = tx.QueryRow(
+		`SELECT milestones_total, milestones_completed, milestones_remaining, milestone_reports_json
+		 FROM agent_runs WHERE run_id = ?`, runID,
+	).Scan(&curTotal, &curCompletedJSON, &curRemainingJSON, &curReportsJSON)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("agent run %q not found", runID)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var completed []string
+	if curCompletedJSON.Valid && curCompletedJSON.String != "" {
+		_ = json.Unmarshal([]byte(curCompletedJSON.String), &completed)
+	}
+	alreadyCompleted := false
+	for _, m := range completed {
+		if m == milestone {
+			alreadyCompleted = true
+			break
+		}
+	}
+	if !alreadyCompleted && milestone != "" {
+		completed = append(completed, milestone)
+	}
+	if completed == nil {
+		completed = []string{}
+	}
+
+	var finalTotal *int
+	if total > 0 {
+		t := total
+		finalTotal = &t
+	} else if curTotal.Valid {
+		t := int(curTotal.Int64)
+		finalTotal = &t
+	}
+
+	var finalRemaining []string
+	if remaining != nil {
+		finalRemaining = make([]string, 0, len(remaining))
+		doneSet := make(map[string]bool, len(completed))
+		for _, c := range completed {
+			doneSet[c] = true
+		}
+		for _, rem := range remaining {
+			if !doneSet[rem] {
+				finalRemaining = append(finalRemaining, rem)
+			}
+		}
+	} else if curRemainingJSON.Valid && curRemainingJSON.String != "" {
+		var prevRem []string
+		_ = json.Unmarshal([]byte(curRemainingJSON.String), &prevRem)
+		finalRemaining = make([]string, 0, len(prevRem))
+		for _, rem := range prevRem {
+			if rem != milestone {
+				finalRemaining = append(finalRemaining, rem)
+			}
+		}
+	} else {
+		finalRemaining = []string{}
+	}
+
+	var reports []MilestoneReport
+	if curReportsJSON.Valid && curReportsJSON.String != "" {
+		_ = json.Unmarshal([]byte(curReportsJSON.String), &reports)
+	}
+	reports = append(reports, MilestoneReport{
+		Milestone: milestone,
+		Next:      next,
+		Note:      note,
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+	})
+
+	completedBytes, _ := json.Marshal(completed)
+	remainingBytes, _ := json.Marshal(finalRemaining)
+	reportsBytes, _ := json.Marshal(reports)
+
+	if _, err := tx.Exec(
+		`UPDATE agent_runs
+		 SET milestones_total = ?, milestones_completed = ?, milestones_remaining = ?, milestone_reports_json = ?
+		 WHERE run_id = ?`,
+		finalTotal, string(completedBytes), string(remainingBytes), string(reportsBytes), runID,
+	); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return idx.GetAgentRun(runID)
+}
+
+const agentRunSelectCols = `run_id, agent_name, role, target_path, started_at, finished_at, status, exit_code, stderr_tail, artifacts_produced_json, COALESCE(denied_tool_calls_json, '[]'),
+		        model, total_cost_usd, duration_api_ms, num_turns, input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens, ttft_ms, COALESCE(metrics_available, 0), failure_reason, remediation_json, error_details_json, driver, provider,
+		        completion_status, milestones_total, milestones_completed, milestones_remaining, milestone_reports_json`
+
 // GetAgentRun retrieves a single run by ID, or nil if not found.
 func (idx *Index) GetAgentRun(runID string) (*AgentRunRow, error) {
 	row := idx.db.QueryRow(
-		`SELECT run_id, agent_name, role, target_path, started_at, finished_at, status, exit_code, stderr_tail, artifacts_produced_json, COALESCE(denied_tool_calls_json, '[]'),
-		        model, total_cost_usd, duration_api_ms, num_turns, input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens, ttft_ms, COALESCE(metrics_available, 0), failure_reason, remediation_json, error_details_json, driver, provider
-		 FROM agent_runs WHERE run_id = ?`, runID,
+		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = ?`, runID,
 	)
 	return scanAgentRun(row)
 }
@@ -1405,9 +1551,7 @@ func (idx *Index) GetAgentRun(runID string) (*AgentRunRow, error) {
 // ListAgentRuns returns runs optionally filtered by status, newest first.
 // When limit <= 0 all matching runs are returned (no server-side truncation).
 func (idx *Index) ListAgentRuns(status string, limit int) ([]*AgentRunRow, error) {
-	const sel = `SELECT run_id, agent_name, role, target_path, started_at, finished_at, status, exit_code, stderr_tail, artifacts_produced_json, COALESCE(denied_tool_calls_json, '[]'),
-			        model, total_cost_usd, duration_api_ms, num_turns, input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens, ttft_ms, COALESCE(metrics_available, 0), failure_reason, remediation_json, error_details_json, driver, provider
-			 FROM agent_runs`
+	const sel = `SELECT ` + agentRunSelectCols + ` FROM agent_runs`
 	var rows *sql.Rows
 	var err error
 	if limit > 0 {
@@ -1440,15 +1584,19 @@ func (idx *Index) ListAgentRuns(status string, limit int) ([]*AgentRunRow, error
 
 // ListAgentRunsByTargetPath returns all runs whose target_path matches the given path, newest first.
 func (idx *Index) ListAgentRunsByTargetPath(targetPath string) ([]*AgentRunRow, error) {
-	return idx.ListAgentRunsFiltered("", targetPath, 0)
+	return idx.ListAgentRunsFiltered("", "", targetPath, 0)
 }
 
-// ListAgentRunsFiltered returns runs matching the optional status, targetPath,
-// and limit filters, newest first. When limit <= 0 all matching runs are
-// returned. The returned slice is always non-nil.
-func (idx *Index) ListAgentRunsFiltered(status, targetPath string, limit int) ([]*AgentRunRow, error) {
+// ListAgentRunsFiltered returns runs matching the optional agentName, status,
+// targetPath, and limit filters, newest first. When limit <= 0 all matching
+// runs are returned. The returned slice is always non-nil.
+func (idx *Index) ListAgentRunsFiltered(agentName, status, targetPath string, limit int) ([]*AgentRunRow, error) {
 	var where []string
 	var args []any
+	if agentName != "" {
+		where = append(where, "agent_name = ?")
+		args = append(args, agentName)
+	}
 	if status != "" {
 		where = append(where, "status = ?")
 		args = append(args, status)
@@ -1459,9 +1607,7 @@ func (idx *Index) ListAgentRunsFiltered(status, targetPath string, limit int) ([
 	}
 
 	var q strings.Builder
-	q.WriteString(`SELECT run_id, agent_name, role, target_path, started_at, finished_at, status, exit_code, stderr_tail, artifacts_produced_json, COALESCE(denied_tool_calls_json, '[]'),
-		        model, total_cost_usd, duration_api_ms, num_turns, input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens, ttft_ms, COALESCE(metrics_available, 0), failure_reason, remediation_json, error_details_json, driver, provider
-		 FROM agent_runs`)
+	q.WriteString(`SELECT ` + agentRunSelectCols + ` FROM agent_runs`)
 	if len(where) > 0 {
 		q.WriteString(" WHERE ")
 		q.WriteString(strings.Join(where, " AND "))
@@ -1595,6 +1741,11 @@ func scanAgentRun(row *sql.Row) (*AgentRunRow, error) {
 	var errorDetailsJSON sql.NullString
 	var driver sql.NullString
 	var provider sql.NullString
+	var completionStatus sql.NullString
+	var milestonesTotal sql.NullInt64
+	var milestonesCompletedJSON sql.NullString
+	var milestonesRemainingJSON sql.NullString
+	var milestoneReportsJSON sql.NullString
 	err := row.Scan(
 		&r.RunID, &r.AgentName, &r.Role, &r.TargetPath,
 		&startedAt, &finishedAt, &r.Status, &exitCode,
@@ -1603,6 +1754,7 @@ func scanAgentRun(row *sql.Row) (*AgentRunRow, error) {
 		&inputTokens, &cacheCreationTokens, &cacheReadTokens, &outputTokens,
 		&ttftMs, &r.MetricsAvailable, &failureReason, &remediationJSON, &errorDetailsJSON,
 		&driver, &provider,
+		&completionStatus, &milestonesTotal, &milestonesCompletedJSON, &milestonesRemainingJSON, &milestoneReportsJSON,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -1663,6 +1815,22 @@ func scanAgentRun(row *sql.Row) (*AgentRunRow, error) {
 	if provider.Valid {
 		r.Provider = provider.String
 	}
+	if completionStatus.Valid {
+		r.CompletionStatus = &completionStatus.String
+	}
+	if milestonesTotal.Valid {
+		v := int(milestonesTotal.Int64)
+		r.MilestonesTotal = &v
+	}
+	if milestonesCompletedJSON.Valid && milestonesCompletedJSON.String != "" {
+		_ = json.Unmarshal([]byte(milestonesCompletedJSON.String), &r.MilestonesCompleted)
+	}
+	if milestonesRemainingJSON.Valid && milestonesRemainingJSON.String != "" {
+		_ = json.Unmarshal([]byte(milestonesRemainingJSON.String), &r.MilestonesRemaining)
+	}
+	if milestoneReportsJSON.Valid && milestoneReportsJSON.String != "" {
+		_ = json.Unmarshal([]byte(milestoneReportsJSON.String), &r.MilestoneReports)
+	}
 	return &r, nil
 }
 
@@ -1687,6 +1855,11 @@ func scanAgentRunRow(rows *sql.Rows) (*AgentRunRow, error) {
 	var errorDetailsJSON sql.NullString
 	var driver sql.NullString
 	var provider sql.NullString
+	var completionStatus sql.NullString
+	var milestonesTotal sql.NullInt64
+	var milestonesCompletedJSON sql.NullString
+	var milestonesRemainingJSON sql.NullString
+	var milestoneReportsJSON sql.NullString
 	err := rows.Scan(
 		&r.RunID, &r.AgentName, &r.Role, &r.TargetPath,
 		&startedAt, &finishedAt, &r.Status, &exitCode,
@@ -1695,6 +1868,7 @@ func scanAgentRunRow(rows *sql.Rows) (*AgentRunRow, error) {
 		&inputTokens, &cacheCreationTokens, &cacheReadTokens, &outputTokens,
 		&ttftMs, &r.MetricsAvailable, &failureReason, &remediationJSON, &errorDetailsJSON,
 		&driver, &provider,
+		&completionStatus, &milestonesTotal, &milestonesCompletedJSON, &milestonesRemainingJSON, &milestoneReportsJSON,
 	)
 	if err != nil {
 		return nil, err
@@ -1751,6 +1925,22 @@ func scanAgentRunRow(rows *sql.Rows) (*AgentRunRow, error) {
 	}
 	if provider.Valid {
 		r.Provider = provider.String
+	}
+	if completionStatus.Valid {
+		r.CompletionStatus = &completionStatus.String
+	}
+	if milestonesTotal.Valid {
+		v := int(milestonesTotal.Int64)
+		r.MilestonesTotal = &v
+	}
+	if milestonesCompletedJSON.Valid && milestonesCompletedJSON.String != "" {
+		_ = json.Unmarshal([]byte(milestonesCompletedJSON.String), &r.MilestonesCompleted)
+	}
+	if milestonesRemainingJSON.Valid && milestonesRemainingJSON.String != "" {
+		_ = json.Unmarshal([]byte(milestonesRemainingJSON.String), &r.MilestonesRemaining)
+	}
+	if milestoneReportsJSON.Valid && milestoneReportsJSON.String != "" {
+		_ = json.Unmarshal([]byte(milestoneReportsJSON.String), &r.MilestoneReports)
 	}
 	return &r, nil
 }
@@ -1954,6 +2144,12 @@ func (idx *Index) ensureAgentRunsTable() error {
 	// agent-logging-provider-driver Milestone 1: record driver/provider per run.
 	_, _ = idx.db.Exec(`ALTER TABLE agent_runs ADD COLUMN driver TEXT`)
 	_, _ = idx.db.Exec(`ALTER TABLE agent_runs ADD COLUMN provider TEXT`)
+	// mcp-interface BE-1 / agent-definition-of-done: milestone & completion tracking.
+	_, _ = idx.db.Exec(`ALTER TABLE agent_runs ADD COLUMN completion_status TEXT`)
+	_, _ = idx.db.Exec(`ALTER TABLE agent_runs ADD COLUMN milestones_total INTEGER`)
+	_, _ = idx.db.Exec(`ALTER TABLE agent_runs ADD COLUMN milestones_completed TEXT`)
+	_, _ = idx.db.Exec(`ALTER TABLE agent_runs ADD COLUMN milestones_remaining TEXT`)
+	_, _ = idx.db.Exec(`ALTER TABLE agent_runs ADD COLUMN milestone_reports_json TEXT`)
 	// Covering indexes for the report's primary filter dimensions.
 	_, _ = idx.db.Exec(`CREATE INDEX IF NOT EXISTS idx_agent_runs_started_at ON agent_runs(started_at)`)
 	_, _ = idx.db.Exec(`CREATE INDEX IF NOT EXISTS idx_agent_runs_agent_name ON agent_runs(agent_name)`)
