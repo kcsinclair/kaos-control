@@ -1,7 +1,7 @@
 ---
 title: "Frontend Plan: Agent Definition of Done"
 type: plan-frontend
-status: in-development
+status: done
 lineage: agent-definition-of-done
 parent: lifecycle/requirements/agent-definition-of-done-2.md
 created: "2026-12-19T03:05:00Z"
