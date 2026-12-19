@@ -22,6 +22,7 @@ import (
 	"github.com/kaos-control/kaos-control/cmd/kaos-control/devopscmd"
 	"github.com/kaos-control/kaos-control/cmd/kaos-control/hookcmd"
 	"github.com/kaos-control/kaos-control/cmd/kaos-control/lintcmd"
+	"github.com/kaos-control/kaos-control/cmd/kaos-control/mcpcmd"
 	"github.com/kaos-control/kaos-control/cmd/kaos-control/projectcmd"
 	"github.com/kaos-control/kaos-control/cmd/kaos-control/questionscmd"
 	"github.com/kaos-control/kaos-control/cmd/kaos-control/queuecmd"
@@ -65,6 +66,7 @@ Commands:
   reports            View aggregated agent usage, cost, and token reports
   queue              Inspect, enqueue, cancel, pause, and resume the work queue
   agents             List agents, run/inspect/stream logs, and kill agent runs
+  mcp                Run the stdio Model Context Protocol (MCP) server bridge
   devops             DevOps operations against a registered project
   hook-helper        PreToolUse hook helper (called by Claude Code)
   backfill-created   Add created: frontmatter to legacy artefacts using
@@ -140,6 +142,8 @@ func main() {
 			os.Exit(queuecmd.Run(os.Args[2:]))
 		case "agents":
 			os.Exit(agentscmd.Run(os.Args[2:]))
+		case "mcp":
+			os.Exit(mcpcmd.Run(os.Args[2:]))
 		case "devops":
 			os.Exit(devopscmd.Run(os.Args[2:]))
 		case "hook-helper":
