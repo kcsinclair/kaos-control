@@ -3,7 +3,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import * as agentsApi from '@/api/agents'
-import type { AgentRunRow, RunResult } from '@/types/api'
+import type { AgentRunRow, AgentMilestoneReport, RunResult } from '@/types/api'
 import RunSummaryCard from './RunSummaryCard.vue'
 import RunDenialSummary from './RunDenialSummary.vue'
 import RunFailureBanner from './RunFailureBanner.vue'
@@ -180,6 +180,84 @@ const isWarmingUp = computed(() =>
   run.value?.status === 'running' && (liveWarmup.value === 'model_loading' || liveWarmup.value === 'warming_up'),
 )
 const warmupDetail = computed(() => agentsStore.runs.find((r) => r.run_id === props.runId)?.warmup_message ?? null)
+
+// Live merged milestone progress from WS updates (agentsStore) and the fetched run snapshot.
+const milestoneState = computed(() => {
+  const liveSnap = agentsStore.milestonesForRun(props.runId)
+  const liveRun = agentsStore.runs.find((r) => r.run_id === props.runId)
+  const liveReports = agentsStore.milestoneReportsByRun.get(props.runId) ?? []
+  const snapshot = run.value
+
+  const completedSeen = new Set<string>()
+  const completed: string[] = []
+  for (const list of [
+    snapshot?.milestones_completed,
+    liveRun?.milestones_completed,
+    liveSnap?.milestones_completed,
+  ]) {
+    if (!list) continue
+    for (const id of list) {
+      if (id && !completedSeen.has(id)) {
+        completedSeen.add(id)
+        completed.push(id)
+      }
+    }
+  }
+
+  const rawRemaining =
+    liveSnap?.milestones_remaining ??
+    liveRun?.milestones_remaining ??
+    snapshot?.milestones_remaining ??
+    []
+  const remainingSeen = new Set<string>()
+  const remaining: string[] = []
+  for (const id of rawRemaining) {
+    if (id && !completedSeen.has(id) && !remainingSeen.has(id)) {
+      remainingSeen.add(id)
+      remaining.push(id)
+    }
+  }
+
+  const total =
+    (typeof liveSnap?.milestones_total === 'number' && liveSnap.milestones_total > 0
+      ? liveSnap.milestones_total
+      : undefined) ??
+    (typeof liveRun?.milestones_total === 'number' && liveRun.milestones_total > 0
+      ? liveRun.milestones_total
+      : undefined) ??
+    (typeof snapshot?.milestones_total === 'number' && snapshot.milestones_total > 0
+      ? snapshot.milestones_total
+      : 0)
+
+  const reports: AgentMilestoneReport[] = []
+  const reportIndex = new Map<string, number>()
+  for (const list of [
+    snapshot?.milestone_reports,
+    liveRun?.milestone_reports,
+    liveReports,
+  ]) {
+    if (!list) continue
+    for (const entry of list) {
+      if (!entry?.milestone) continue
+      const existingIdx = reportIndex.get(entry.milestone)
+      if (existingIdx !== undefined) {
+        reports[existingIdx] = entry
+      } else {
+        reportIndex.set(entry.milestone, reports.length)
+        reports.push(entry)
+      }
+    }
+  }
+
+  const hasData = completed.length > 0 || remaining.length > 0 || reports.length > 0
+  const reportedCount = completed.length || reports.length
+  const summaryText =
+    total > 0
+      ? `${completed.length} / ${total} milestones completed`
+      : `${reportedCount} milestone${reportedCount === 1 ? '' : 's'} reported`
+
+  return { completed, remaining, total, reports, hasData, summaryText }
+})
 
 // Human labels for the known error_details keys (ClassifyRunError /
 // recordPreflightFailure); anything else falls back to its raw key so a
@@ -383,6 +461,60 @@ function handleKeydown(e: KeyboardEvent) {
           <div v-if="isWarmingUp" class="rdm-warmup" role="status" aria-live="polite">
             <span class="rdm-warmup-dot" aria-hidden="true"></span>
             <span>Warming up model weights in memory...<template v-if="warmupDetail"> {{ warmupDetail }}</template></span>
+          </div>
+
+          <!-- Live Milestone Progress (FR-21) -->
+          <div v-if="milestoneState.hasData" class="rdm-field rdm-milestones">
+            <div class="rdm-milestones-header">
+              <div class="rdm-field-label">Milestone Progress</div>
+              <span class="rdm-milestones-summary" role="status" aria-live="polite">
+                {{ milestoneState.summaryText }}
+              </span>
+            </div>
+
+            <ul
+              v-if="milestoneState.completed.length || milestoneState.remaining.length"
+              class="rdm-milestone-pills"
+              role="list"
+              aria-label="Milestones"
+            >
+              <li
+                v-for="id in milestoneState.completed"
+                :key="`done-${id}`"
+                class="rdm-milestone-pill"
+                data-milestone-state="completed"
+              >
+                <span aria-hidden="true">✓</span> {{ id }}
+              </li>
+              <li
+                v-for="id in milestoneState.remaining"
+                :key="`rem-${id}`"
+                class="rdm-milestone-pill"
+                data-milestone-state="remaining"
+              >
+                {{ id }}
+              </li>
+            </ul>
+
+            <ol
+              v-if="milestoneState.reports.length"
+              class="rdm-milestone-reports"
+              role="list"
+              aria-label="Milestone reports"
+            >
+              <li
+                v-for="rep in milestoneState.reports"
+                :key="`${rep.milestone}-${rep.timestamp}`"
+                class="rdm-milestone-report-row"
+              >
+                <span class="rdm-milestone-report-id">{{ rep.milestone }}</span>
+                <span v-if="rep.next" class="rdm-milestone-report-next">→ {{ rep.next }}</span>
+                <span v-if="rep.note" class="rdm-milestone-report-note">{{ rep.note }}</span>
+                <time class="rdm-milestone-report-time" :datetime="rep.timestamp">
+                  {{ new Date(rep.timestamp).toLocaleTimeString() }}
+                </time>
+              </li>
+            </ol>
           </div>
 
           <!-- Multi-turn timeline -->
@@ -948,5 +1080,91 @@ function handleKeydown(e: KeyboardEvent) {
 }
 .rdm-code-block--res {
   color: #86efac;
+}
+
+/* Milestone progress (FR-21) */
+.rdm-milestones {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  padding: var(--space-3);
+  background: var(--color-surface);
+  gap: var(--space-2);
+}
+.rdm-milestones-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.rdm-milestones-summary {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text);
+}
+.rdm-milestone-pills {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.rdm-milestone-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: monospace;
+}
+.rdm-milestone-pill[data-milestone-state="completed"] {
+  background: var(--badge-done-bg, #dcfce7);
+  color: var(--badge-done-text, #166534);
+}
+.rdm-milestone-pill[data-milestone-state="remaining"] {
+  background: var(--badge-in-progress-bg, #fef3c7);
+  color: var(--badge-in-progress-text, #92400e);
+}
+.rdm-milestone-reports {
+  list-style: none;
+  margin: 0;
+  padding: var(--space-2) 0 0 0;
+  border-top: 1px solid var(--color-border);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.rdm-milestone-report-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-size: 12px;
+}
+.rdm-milestone-report-id {
+  font-family: monospace;
+  font-weight: 600;
+  color: var(--color-text);
+  flex-shrink: 0;
+}
+.rdm-milestone-report-next {
+  font-family: monospace;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  flex-shrink: 0;
+}
+.rdm-milestone-report-note {
+  color: var(--color-text);
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+.rdm-milestone-report-time {
+  margin-left: auto;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  flex-shrink: 0;
 }
 </style>

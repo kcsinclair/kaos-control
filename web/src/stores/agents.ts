@@ -6,6 +6,8 @@ import * as agentsApi from '@/api/agents'
 import type {
   AgentRunRow,
   AgentSummary,
+  AgentMilestoneReport,
+  AgentMilestoneUpdatePayload,
   RunResult,
   PermissionDecision,
   QuotaStatusPayload,
@@ -188,6 +190,37 @@ function formatPermissionEvent(ev: PermissionDecision): string {
   return `[PERMISSION] ${icon} ${ev.tool_name}${target ? ' ' + target : ''} — ${ev.reason}`
 }
 
+function dedupeMilestoneIds(items: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of items) {
+    if (item && !seen.has(item)) {
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  return out
+}
+
+function mergeMilestoneReport(
+  existing: readonly AgentMilestoneReport[],
+  incoming: AgentMilestoneReport,
+): AgentMilestoneReport[] {
+  const idx = existing.findIndex((r) => r.milestone === incoming.milestone)
+  if (idx >= 0) {
+    const next = existing.slice()
+    next[idx] = incoming
+    return next
+  }
+  return [...existing, incoming]
+}
+
+function formatMilestoneEvent(ev: AgentMilestoneUpdatePayload): string {
+  const nextPart = ev.next ? ` (next: ${ev.next})` : ''
+  const notePart = ev.note ? ` — ${ev.note}` : ''
+  return `✓ milestone ${ev.milestone} completed${nextPart}${notePart}`
+}
+
 export const useAgentsStore = defineStore('agents', () => {
   const runs = ref<AgentRunRow[]>([])
   const agents = ref<AgentSummary[]>([])
@@ -217,6 +250,12 @@ export const useAgentsStore = defineStore('agents', () => {
 
   /** Latest quota status received via agent.quota_status WS events, keyed by run_id. */
   const quotaByRun = ref(new Map<string, QuotaStatusPayload>())
+
+  /** Latest milestone snapshot received via agent.milestone_update WS events, keyed by run_id. */
+  const milestoneProgressByRun = ref(new Map<string, AgentMilestoneUpdatePayload>())
+
+  /** Deduplicated milestone reports accumulated via agent.milestone_update WS events, keyed by run_id. */
+  const milestoneReportsByRun = ref(new Map<string, AgentMilestoneReport[]>())
 
   const activeRuns = computed(() => runs.value.filter((r) => r.status === 'running'))
 
@@ -346,12 +385,87 @@ export const useAgentsStore = defineStore('agents', () => {
       if (lines.length > 200) lines.splice(0, lines.length - 200)
     } else if (type === 'agent.quota_status') {
       quotaByRun.value.set(runId, payload as unknown as QuotaStatusPayload)
+    } else if (type === 'agent.milestone_update') {
+      const ev = payload as unknown as AgentMilestoneUpdatePayload
+      const idx = runs.value.findIndex((r) => r.run_id === runId)
+      const existingRun = idx >= 0 ? runs.value[idx] : undefined
+      const prevSnap = milestoneProgressByRun.value.get(runId)
+
+      const completed = dedupeMilestoneIds([
+        ...(existingRun?.milestones_completed ?? []),
+        ...(prevSnap?.milestones_completed ?? []),
+        ...(Array.isArray(ev.milestones_completed) ? ev.milestones_completed : []),
+        ...(ev.milestone ? [ev.milestone] : []),
+      ])
+      const completedSet = new Set(completed)
+      const rawRemaining = Array.isArray(ev.milestones_remaining)
+        ? ev.milestones_remaining
+        : (existingRun?.milestones_remaining ?? prevSnap?.milestones_remaining ?? [])
+      const remaining = dedupeMilestoneIds(rawRemaining).filter((id) => !completedSet.has(id))
+
+      const resolvedTotal =
+        typeof ev.milestones_total === 'number' && ev.milestones_total > 0
+          ? ev.milestones_total
+          : (existingRun?.milestones_total ??
+              prevSnap?.milestones_total ??
+              (typeof ev.milestones_total === 'number' ? ev.milestones_total : undefined))
+
+      const timestamp = ev.timestamp || new Date().toISOString()
+      const baseReports =
+        milestoneReportsByRun.value.get(runId) ??
+        existingRun?.milestone_reports ??
+        []
+      const updatedReports = ev.milestone
+        ? mergeMilestoneReport(baseReports, {
+            milestone: ev.milestone,
+            ...(ev.next ? { next: ev.next } : {}),
+            ...(ev.note ? { note: ev.note } : {}),
+            timestamp,
+          })
+        : baseReports.slice()
+
+      milestoneReportsByRun.value.set(runId, updatedReports)
+
+      const targetPath = ev.target_path ?? existingRun?.target_path ?? prevSnap?.target_path
+      const snapshot: AgentMilestoneUpdatePayload = {
+        run_id: runId,
+        agent: ev.agent ?? existingRun?.agent_name ?? prevSnap?.agent ?? '',
+        ...(targetPath ? { target_path: targetPath } : {}),
+        milestone: ev.milestone ?? prevSnap?.milestone ?? '',
+        ...(ev.next ? { next: ev.next } : {}),
+        ...(ev.note ? { note: ev.note } : {}),
+        ...(resolvedTotal !== undefined && resolvedTotal !== null
+          ? { milestones_total: resolvedTotal }
+          : {}),
+        milestones_completed: completed,
+        milestones_remaining: remaining,
+        timestamp,
+      }
+      milestoneProgressByRun.value.set(runId, snapshot)
+
+      if (idx >= 0) {
+        runs.value[idx] = {
+          ...runs.value[idx],
+          milestones_total: resolvedTotal ?? null,
+          milestones_completed: completed,
+          milestones_remaining: remaining,
+          milestone_reports: updatedReports,
+        }
+      }
+
+      if (ev.milestone) {
+        if (!progressLines.value.has(runId)) progressLines.value.set(runId, [])
+        const lines = progressLines.value.get(runId)!
+        lines.push(formatMilestoneEvent(ev))
+        if (lines.length > 200) lines.splice(0, lines.length - 200)
+      }
     } else if (type === 'agent.finished' || type === 'agent.failed') {
       const idx = runs.value.findIndex((r) => r.run_id === runId)
       const newStatus = (payload.status as string) ?? (type === 'agent.finished' ? 'done' : 'failed')
       if (idx >= 0) {
+        const existing = runs.value[idx]
         runs.value[idx] = {
-          ...runs.value[idx],
+          ...existing,
           status: newStatus,
           finished_at: new Date().toISOString(),
           artifacts_produced: (payload.artifacts as string[]) ?? [],
@@ -360,9 +474,29 @@ export const useAgentsStore = defineStore('agents', () => {
           remediation: (payload.remediation as string[] | null | undefined) ?? null,
           error_details: (payload.error_details as Record<string, unknown> | null | undefined) ?? null,
           denied_tool_calls: (payload.denied_tool_calls as import('@/types/api').DenialRecord[] | null | undefined) ?? null,
-          ttft_ms: typeof payload.ttft_ms === 'number' ? payload.ttft_ms : runs.value[idx].ttft_ms,
+          ttft_ms: typeof payload.ttft_ms === 'number' ? payload.ttft_ms : existing.ttft_ms,
           warmup_state: null,
           warmup_message: null,
+          completion_status:
+            payload.completion_status !== undefined
+              ? (payload.completion_status as AgentRunRow['completion_status'])
+              : existing.completion_status,
+          milestones_total:
+            typeof payload.milestones_total === 'number'
+              ? payload.milestones_total
+              : existing.milestones_total,
+          milestones_completed:
+            Array.isArray(payload.milestones_completed)
+              ? (payload.milestones_completed as string[])
+              : existing.milestones_completed,
+          milestones_remaining:
+            Array.isArray(payload.milestones_remaining)
+              ? (payload.milestones_remaining as string[])
+              : existing.milestones_remaining,
+          milestone_reports:
+            Array.isArray(payload.milestone_reports)
+              ? (payload.milestone_reports as AgentMilestoneReport[])
+              : existing.milestone_reports,
         }
       }
       // Cache the result payload if provided by the backend.
@@ -403,6 +537,10 @@ export const useAgentsStore = defineStore('agents', () => {
     return quotaByRun.value.get(runId) ?? null
   }
 
+  function milestonesForRun(runId: string): AgentMilestoneUpdatePayload | null {
+    return milestoneProgressByRun.value.get(runId) ?? null
+  }
+
   return {
     runs,
     agents,
@@ -410,6 +548,8 @@ export const useAgentsStore = defineStore('agents', () => {
     progressLines,
     permissionEvents,
     quotaByRun,
+    milestoneProgressByRun,
+    milestoneReportsByRun,
     activeRuns,
     runningCountByAgent,
     readyCounts,
@@ -424,6 +564,7 @@ export const useAgentsStore = defineStore('agents', () => {
     fetchRunsByTargetPath,
     getRunResult,
     quotaForRun,
+    milestonesForRun,
     onWsEvent,
   }
 })

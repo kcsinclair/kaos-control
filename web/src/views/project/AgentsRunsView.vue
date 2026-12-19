@@ -265,6 +265,29 @@ function elapsed(row: { started_at: string; finished_at?: string }): string {
   return `${mins}m ${secs % 60}s`
 }
 
+function milestoneSummaryForRun(run: AgentRunRow): { label: string; title: string } | null {
+  const live = store.milestonesForRun(run.run_id)
+  const completed = live?.milestones_completed?.length
+    ? live.milestones_completed
+    : (run.milestones_completed ?? [])
+  if (!completed.length) return null
+
+  const total =
+    typeof live?.milestones_total === 'number' && live.milestones_total > 0
+      ? live.milestones_total
+      : (run.milestones_total ?? 0)
+  const latest = live?.milestone || completed[completed.length - 1]
+  const label =
+    total > 0
+      ? `${latest} (${completed.length}/${total})`
+      : `${completed.length} milestone${completed.length === 1 ? '' : 's'}`
+  const title =
+    total > 0
+      ? `${completed.length} of ${total} milestones completed: ${completed.join(', ')}`
+      : `${completed.length} milestone${completed.length === 1 ? '' : 's'} reported: ${completed.join(', ')}`
+  return { label, title }
+}
+
 async function kill(runId: string) {
   try {
     await store.killRun(project, runId)
@@ -365,6 +388,11 @@ onMounted(() => {
                     <span class="warmup-dot" aria-hidden="true"></span>
                     Warming up…
                   </span>
+                  <span
+                    v-if="milestoneSummaryForRun(run)"
+                    class="milestone-badge"
+                    :title="milestoneSummaryForRun(run)!.title"
+                  >{{ milestoneSummaryForRun(run)!.label }}</span>
                 </td>
                 <td class="cell-muted">{{ new Date(run.started_at).toLocaleString() }}</td>
                 <td class="cell-muted">{{ elapsed(run) }}</td>
@@ -691,6 +719,18 @@ onMounted(() => {
   border: 1px solid #f59e0b;
   white-space: nowrap;
   cursor: help;
+}
+.milestone-badge {
+  display: inline-block;
+  margin-left: var(--space-1);
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: monospace;
+  background: var(--badge-done-bg, #dcfce7);
+  color: var(--badge-done-text, #166534);
+  white-space: nowrap;
 }
 .warmup-dot {
   width: 6px;
