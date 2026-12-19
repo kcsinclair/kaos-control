@@ -1,7 +1,7 @@
 ---
 title: "Tests — CLI Commands for Queue Management and Agent Runs"
 type: test
-status: in-qa
+status: approved
 lineage: cli-queue-and-agent-runs
 parent: lifecycle/test-plans/cli-queue-and-agent-runs-5-test.md
 created: "2026-12-19T05:45:00Z"
