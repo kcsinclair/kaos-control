@@ -1,7 +1,7 @@
 ---
 title: Agent Definition of Done
 type: requirement
-status: approved
+status: planning
 lineage: agent-definition-of-done
 created: "2026-08-22T09:00:00Z"
 priority: high
