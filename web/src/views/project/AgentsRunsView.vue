@@ -20,6 +20,7 @@ import RunSummaryCard from '@/components/agent/RunSummaryCard.vue'
 import RunDenialSummary from '@/components/agent/RunDenialSummary.vue'
 import RawLogModal from '@/components/agent/RawLogModal.vue'
 import RunDetailModal from '@/components/agent/RunDetailModal.vue'
+import MilestoneProgress from '@/components/agent/MilestoneProgress.vue'
 import TablePagination from '@/components/common/TablePagination.vue'
 import SortHeader from '@/components/SortHeader.vue'
 import type { AgentSummary, AgentRunRow } from '@/types/api'
@@ -265,27 +266,62 @@ function elapsed(row: { started_at: string; finished_at?: string }): string {
   return `${mins}m ${secs % 60}s`
 }
 
-function milestoneSummaryForRun(run: AgentRunRow): { label: string; title: string } | null {
+function milestoneSummaryForRun(run: AgentRunRow): { label: string; title: string; isPartial: boolean } | null {
   const live = store.milestonesForRun(run.run_id)
   const completed = live?.milestones_completed?.length
     ? live.milestones_completed
     : (run.milestones_completed ?? [])
-  if (!completed.length) return null
-
+  const remaining = live?.milestones_remaining?.length
+    ? live.milestones_remaining
+    : (run.milestones_remaining ?? [])
   const total =
     typeof live?.milestones_total === 'number' && live.milestones_total > 0
       ? live.milestones_total
       : (run.milestones_total ?? 0)
+  const completionStatus = live?.completion_status ?? run.completion_status ?? null
+  const isPartial = completionStatus === 'partial'
+
+  if (!completed.length && !remaining.length && total <= 0) return null
+
+  const effectiveTotal = total > 0 ? total : completed.length + remaining.length
   const latest = live?.milestone || completed[completed.length - 1]
-  const label =
-    total > 0
-      ? `${latest} (${completed.length}/${total})`
-      : `${completed.length} milestone${completed.length === 1 ? '' : 's'}`
+  let label: string
+  if (isPartial && effectiveTotal > 0) {
+    label = `${completed.length}/${effectiveTotal}`
+  } else if (effectiveTotal > 0 && latest) {
+    label = `${latest} (${completed.length}/${effectiveTotal})`
+  } else if (effectiveTotal > 0) {
+    label = `${completed.length}/${effectiveTotal}`
+  } else {
+    label = `${completed.length} milestone${completed.length === 1 ? '' : 's'}`
+  }
+
   const title =
-    total > 0
-      ? `${completed.length} of ${total} milestones completed: ${completed.join(', ')}`
+    effectiveTotal > 0
+      ? `${completed.length} of ${effectiveTotal} milestones completed${completed.length ? `: ${completed.join(', ')}` : ''}`
       : `${completed.length} milestone${completed.length === 1 ? '' : 's'} reported: ${completed.join(', ')}`
-  return { label, title }
+  return { label, title, isPartial }
+}
+
+function hasMilestoneData(run: AgentRunRow): boolean {
+  const live = store.milestonesForRun(run.run_id)
+  return Boolean(
+    live?.completion_status ||
+      run.completion_status ||
+      (live?.milestones_total ?? 0) > 0 ||
+      (run.milestones_total ?? 0) > 0 ||
+      live?.milestones_completed?.length ||
+      run.milestones_completed?.length ||
+      live?.milestones_remaining?.length ||
+      run.milestones_remaining?.length ||
+      live?.milestones_manual?.length ||
+      run.milestones_manual?.length,
+  )
+}
+
+function runAutoContinueCount(run: AgentRunRow): number {
+  const live = store.milestonesForRun(run.run_id)
+  return live?.auto_continue_count ?? run.auto_continue_count ?? 0
 }
 
 async function kill(runId: string) {
@@ -375,6 +411,11 @@ onMounted(() => {
                 <td>
                   <span class="status-chip" :data-status="run.status">{{ run.status }}</span>
                   <span
+                    v-if="(store.milestonesForRun(run.run_id)?.completion_status ?? run.completion_status) === 'partial'"
+                    class="partial-badge"
+                    title="Run ended with remaining uncommitted milestones"
+                  >Partial</span>
+                  <span
                     v-if="run.status === 'failed' && run.failure_reason"
                     class="failure-badge"
                     :title="failureBadgeTitle(run.failure_reason)"
@@ -391,8 +432,14 @@ onMounted(() => {
                   <span
                     v-if="milestoneSummaryForRun(run)"
                     class="milestone-badge"
+                    :class="{ 'milestone-badge--partial': milestoneSummaryForRun(run)!.isPartial }"
                     :title="milestoneSummaryForRun(run)!.title"
                   >{{ milestoneSummaryForRun(run)!.label }}</span>
+                  <span
+                    v-if="runAutoContinueCount(run) > 0"
+                    class="autocontinue-badge"
+                    :title="`Auto-continue attempt ${runAutoContinueCount(run)}`"
+                  >↻ #{{ runAutoContinueCount(run) }}</span>
                 </td>
                 <td class="cell-muted">{{ new Date(run.started_at).toLocaleString() }}</td>
                 <td class="cell-muted">{{ elapsed(run) }}</td>
@@ -421,6 +468,20 @@ onMounted(() => {
                     v-else-if="run.status === 'done' && run.denied_tool_calls?.length"
                     :denial-count="run.denied_tool_calls.length"
                   />
+                  <!-- Milestone progress (Definition of Done / FR-6.3) -->
+                  <div v-if="hasMilestoneData(run)" class="detail-section">
+                    <div class="detail-label">Milestone progress</div>
+                    <MilestoneProgress
+                      mode="compact"
+                      :completion-status="store.milestonesForRun(run.run_id)?.completion_status ?? run.completion_status"
+                      :total="store.milestonesForRun(run.run_id)?.milestones_total ?? run.milestones_total"
+                      :completed="store.milestonesForRun(run.run_id)?.milestones_completed ?? run.milestones_completed"
+                      :remaining="store.milestonesForRun(run.run_id)?.milestones_remaining ?? run.milestones_remaining"
+                      :manual="store.milestonesForRun(run.run_id)?.milestones_manual ?? run.milestones_manual"
+                      :auto-continue-count="runAutoContinueCount(run)"
+                      :marker-mismatch="Boolean(store.milestonesForRun(run.run_id)?.marker_mismatch || run.error_details?.marker_mismatch)"
+                    />
+                  </div>
                   <!-- Live progress for running runs -->
                   <div v-if="run.status === 'running' && store.progressLines.get(run.run_id)?.length" class="detail-section">
                     <div class="detail-label">Progress</div>
@@ -720,6 +781,17 @@ onMounted(() => {
   white-space: nowrap;
   cursor: help;
 }
+.partial-badge {
+  display: inline-block;
+  margin-left: var(--space-1);
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--badge-in-progress-bg);
+  color: var(--badge-in-progress-text);
+  white-space: nowrap;
+}
 .milestone-badge {
   display: inline-block;
   margin-left: var(--space-1);
@@ -731,6 +803,24 @@ onMounted(() => {
   background: var(--badge-done-bg, #dcfce7);
   color: var(--badge-done-text, #166534);
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.milestone-badge--partial {
+  background: var(--badge-in-progress-bg);
+  color: var(--badge-in-progress-text);
+}
+.autocontinue-badge {
+  display: inline-block;
+  margin-left: var(--space-1);
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--color-accent-subtle);
+  color: var(--color-accent);
+  white-space: nowrap;
+  cursor: help;
+  font-variant-numeric: tabular-nums;
 }
 .warmup-dot {
   width: 6px;

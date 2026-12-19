@@ -9,9 +9,13 @@ import RunDenialSummary from './RunDenialSummary.vue'
 import RunFailureBanner from './RunFailureBanner.vue'
 import RawLogModal from './RawLogModal.vue'
 import TestRunSummaryCard from './TestRunSummaryCard.vue'
+import MilestoneProgress from './MilestoneProgress.vue'
 import { useAgentsStore } from '@/stores/agents'
 import { useProviderSwitchStore } from '@/stores/providerSwitch'
+import { useQueueStore } from '@/stores/queue'
+import { useUiStore } from '@/stores/ui'
 import { parseLogTurns } from '@/lib/logParser'
+import { buildResumePrompt } from '@/lib/milestones'
 import type { RunTurn } from '@/types/api'
 
 const props = defineProps<{
@@ -59,8 +63,11 @@ function toggleToolRes(id: string) {
 
 const TERMINAL_RUN_STATUSES = new Set(['done', 'failed', 'killed', 'killed-timeout'])
 const showRawLog = ref(false)
+const resuming = ref(false)
 const agentsStore = useAgentsStore()
 const providerSwitchStore = useProviderSwitchStore()
+const queueStore = useQueueStore()
+const ui = useUiStore()
 
 // FR-7.3: this run was interrupted with a suspected partial commit and is
 // held pending an operator decision — no auto-rerun or auto-rollback.
@@ -87,6 +94,31 @@ watch(
       resultLoading.value = false
     }
   },
+)
+
+// Keep `run` synchronized with live WS updates in agentsStore.runs (e.g. when
+// a run finishes or emits DoD milestone updates while the modal is open).
+watch(
+  () => agentsStore.runs.find((r) => r.run_id === props.runId),
+  (live) => {
+    if (!live || !run.value) return
+    run.value = {
+      ...run.value,
+      status: live.status,
+      finished_at: live.finished_at ?? run.value.finished_at,
+      artifacts_produced: live.artifacts_produced?.length ? live.artifacts_produced : run.value.artifacts_produced,
+      failure_reason: live.failure_reason !== undefined ? live.failure_reason : run.value.failure_reason,
+      error_details: live.error_details !== undefined ? live.error_details : run.value.error_details,
+      completion_status: live.completion_status !== undefined ? live.completion_status : run.value.completion_status,
+      milestones_total: live.milestones_total !== undefined ? live.milestones_total : run.value.milestones_total,
+      milestones_completed: live.milestones_completed !== undefined ? live.milestones_completed : run.value.milestones_completed,
+      milestones_remaining: live.milestones_remaining !== undefined ? live.milestones_remaining : run.value.milestones_remaining,
+      milestones_manual: live.milestones_manual !== undefined ? live.milestones_manual : run.value.milestones_manual,
+      auto_continue_count: live.auto_continue_count !== undefined ? live.auto_continue_count : run.value.auto_continue_count,
+      milestone_reports: live.milestone_reports !== undefined ? live.milestone_reports : run.value.milestone_reports,
+    }
+  },
+  { deep: true },
 )
 
 // Focus management: save element that had focus before the modal opened.
@@ -188,13 +220,19 @@ const milestoneState = computed(() => {
   const liveReports = agentsStore.milestoneReportsByRun.get(props.runId) ?? []
   const snapshot = run.value
 
+  const completionStatus =
+    liveSnap?.completion_status ??
+    liveRun?.completion_status ??
+    snapshot?.completion_status ??
+    null
+
+  const isAuthoritativeDoD = Boolean(liveSnap?.completion_status)
   const completedSeen = new Set<string>()
   const completed: string[] = []
-  for (const list of [
-    snapshot?.milestones_completed,
-    liveRun?.milestones_completed,
-    liveSnap?.milestones_completed,
-  ]) {
+  const completedSources = isAuthoritativeDoD
+    ? [liveSnap?.milestones_completed]
+    : [snapshot?.milestones_completed, liveRun?.milestones_completed, liveSnap?.milestones_completed]
+  for (const list of completedSources) {
     if (!list) continue
     for (const id of list) {
       if (id && !completedSeen.has(id)) {
@@ -218,6 +256,20 @@ const milestoneState = computed(() => {
     }
   }
 
+  const rawManual =
+    liveSnap?.milestones_manual ??
+    liveRun?.milestones_manual ??
+    snapshot?.milestones_manual ??
+    []
+  const manualSeen = new Set<string>()
+  const manual: string[] = []
+  for (const id of rawManual) {
+    if (id && !manualSeen.has(id)) {
+      manualSeen.add(id)
+      manual.push(id)
+    }
+  }
+
   const total =
     (typeof liveSnap?.milestones_total === 'number' && liveSnap.milestones_total > 0
       ? liveSnap.milestones_total
@@ -228,6 +280,18 @@ const milestoneState = computed(() => {
     (typeof snapshot?.milestones_total === 'number' && snapshot.milestones_total > 0
       ? snapshot.milestones_total
       : 0)
+
+  const autoContinueCount =
+    liveSnap?.auto_continue_count ??
+    liveRun?.auto_continue_count ??
+    snapshot?.auto_continue_count ??
+    0
+
+  const markerMismatch = Boolean(
+    liveSnap?.marker_mismatch ||
+      liveRun?.error_details?.marker_mismatch ||
+      snapshot?.error_details?.marker_mismatch,
+  )
 
   const reports: AgentMilestoneReport[] = []
   const reportIndex = new Map<string, number>()
@@ -249,15 +313,72 @@ const milestoneState = computed(() => {
     }
   }
 
-  const hasData = completed.length > 0 || remaining.length > 0 || reports.length > 0
+  const hasData =
+    completed.length > 0 ||
+    remaining.length > 0 ||
+    manual.length > 0 ||
+    reports.length > 0 ||
+    Boolean(completionStatus)
   const reportedCount = completed.length || reports.length
   const summaryText =
     total > 0
       ? `${completed.length} / ${total} milestones completed`
-      : `${reportedCount} milestone${reportedCount === 1 ? '' : 's'} reported`
+      : reportedCount > 0
+        ? `${reportedCount} milestone${reportedCount === 1 ? '' : 's'} reported`
+        : ''
 
-  return { completed, remaining, total, reports, hasData, summaryText }
+  return {
+    completionStatus,
+    completed,
+    remaining,
+    manual,
+    total,
+    autoContinueCount,
+    markerMismatch,
+    reports,
+    hasData,
+    summaryText,
+  }
 })
+
+const canResumeRun = computed(() =>
+  Boolean(
+    run.value?.target_path &&
+      milestoneState.value.completionStatus === 'partial' &&
+      run.value.status !== 'running',
+  ),
+)
+
+const isAlreadyQueued = computed(() => {
+  const path = run.value?.target_path
+  if (!path) return false
+  const snap = queueStore.snapshot
+  if (snap.running?.project === props.project && snap.running.artifact_path === path) return true
+  return snap.pending.some((j) => j.project === props.project && j.artifact_path === path)
+})
+
+async function handleResumeRun() {
+  if (!run.value?.target_path || resuming.value || isAlreadyQueued.value) return
+  resuming.value = true
+  try {
+    const resumePrompt = buildResumePrompt(
+      milestoneState.value.completed,
+      milestoneState.value.remaining,
+    )
+    await queueStore.enqueue({
+      project: props.project,
+      artifact_path: run.value.target_path,
+      agent: run.value.agent_name,
+      resume_prompt: resumePrompt,
+    })
+    const nextMs = milestoneState.value.remaining[0]
+    ui.success(nextMs ? `Queued resume run starting at ${nextMs}` : 'Queued resume run')
+  } catch (e: unknown) {
+    ui.error(e instanceof Error ? e.message : 'Failed to enqueue resume run')
+  } finally {
+    resuming.value = false
+  }
+}
 
 // Human labels for the known error_details keys (ClassifyRunError /
 // recordPreflightFailure); anything else falls back to its raw key so a
@@ -270,6 +391,8 @@ const DETAIL_LABELS: Record<string, string> = {
   model: 'Model',
   base_url: 'Endpoint',
   status_code: 'HTTP status',
+  marker_mismatch: 'Completion marker mismatch',
+  dod_reason: 'Definition of Done detail',
 }
 
 function detailLabel(key: string): string {
@@ -441,60 +564,30 @@ function handleKeydown(e: KeyboardEvent) {
             :observe-only="agentsStore.agents.find(a => a.name === run.agent_name)?.observe_only"
           />
 
-          <!-- Run summary card (terminal runs only) -->
-          <div v-if="TERMINAL_RUN_STATUSES.has(run.status)">
-            <div v-if="resultLoading" class="rdm-state">Loading summary…</div>
-            <RunSummaryCard
-              v-else
-              :result="runResult"
-              :driver-available="agentHasTokenMetrics(run)"
-            />
-          </div>
-
-          <!-- Test-runner run summary -->
-          <TestRunSummaryCard
-            v-if="run.run_summary"
-            :summary="run.run_summary"
-          />
-
-          <!-- Warmup indicator — shown before any turn has streamed a token -->
-          <div v-if="isWarmingUp" class="rdm-warmup" role="status" aria-live="polite">
-            <span class="rdm-warmup-dot" aria-hidden="true"></span>
-            <span>Warming up model weights in memory...<template v-if="warmupDetail"> {{ warmupDetail }}</template></span>
-          </div>
-
-          <!-- Live Milestone Progress (FR-21) -->
+          <!-- Milestone Progress (Definition of Done FR-6.3 & MCP FR-21) -->
           <div v-if="milestoneState.hasData" class="rdm-field rdm-milestones">
             <div class="rdm-milestones-header">
               <div class="rdm-field-label">Milestone Progress</div>
-              <span class="rdm-milestones-summary" role="status" aria-live="polite">
+              <span
+                v-if="milestoneState.summaryText"
+                class="rdm-milestones-summary"
+                role="status"
+                aria-live="polite"
+              >
                 {{ milestoneState.summaryText }}
               </span>
             </div>
 
-            <ul
-              v-if="milestoneState.completed.length || milestoneState.remaining.length"
-              class="rdm-milestone-pills"
-              role="list"
-              aria-label="Milestones"
-            >
-              <li
-                v-for="id in milestoneState.completed"
-                :key="`done-${id}`"
-                class="rdm-milestone-pill"
-                data-milestone-state="completed"
-              >
-                <span aria-hidden="true">✓</span> {{ id }}
-              </li>
-              <li
-                v-for="id in milestoneState.remaining"
-                :key="`rem-${id}`"
-                class="rdm-milestone-pill"
-                data-milestone-state="remaining"
-              >
-                {{ id }}
-              </li>
-            </ul>
+            <MilestoneProgress
+              mode="detailed"
+              :completion-status="milestoneState.completionStatus"
+              :total="milestoneState.total || null"
+              :completed="milestoneState.completed"
+              :remaining="milestoneState.remaining"
+              :manual="milestoneState.manual"
+              :auto-continue-count="milestoneState.autoContinueCount"
+              :marker-mismatch="milestoneState.markerMismatch"
+            />
 
             <ol
               v-if="milestoneState.reports.length"
@@ -515,6 +608,28 @@ function handleKeydown(e: KeyboardEvent) {
                 </time>
               </li>
             </ol>
+          </div>
+
+          <!-- Run summary card (terminal runs only) -->
+          <div v-if="TERMINAL_RUN_STATUSES.has(run.status)">
+            <div v-if="resultLoading" class="rdm-state">Loading summary…</div>
+            <RunSummaryCard
+              v-else
+              :result="runResult"
+              :driver-available="agentHasTokenMetrics(run)"
+            />
+          </div>
+
+          <!-- Test-runner run summary -->
+          <TestRunSummaryCard
+            v-if="run.run_summary"
+            :summary="run.run_summary"
+          />
+
+          <!-- Warmup indicator — shown before any turn has streamed a token -->
+          <div v-if="isWarmingUp" class="rdm-warmup" role="status" aria-live="polite">
+            <span class="rdm-warmup-dot" aria-hidden="true"></span>
+            <span>Warming up model weights in memory...<template v-if="warmupDetail"> {{ warmupDetail }}</template></span>
           </div>
 
           <!-- Multi-turn timeline -->
@@ -628,9 +743,18 @@ function handleKeydown(e: KeyboardEvent) {
             class="rdm-state"
           >No output recorded.</div>
 
-          <!-- View Full Log button -->
+          <!-- Action bar: Resume Agent Run (on partial runs) & View Full Log -->
           <div class="rdm-log-action">
             <button
+              v-if="canResumeRun"
+              type="button"
+              class="rdm-btn-resume"
+              :disabled="resuming || isAlreadyQueued"
+              :title="isAlreadyQueued ? 'A job for this artifact is already queued or running' : (milestoneState.remaining[0] ? `Resume ${run.agent_name} at ${milestoneState.remaining[0]}` : `Resume ${run.agent_name}`)"
+              @click="handleResumeRun"
+            >{{ isAlreadyQueued ? 'Resume Queued' : resuming ? 'Queueing…' : 'Resume Agent Run' }}</button>
+            <button
+              type="button"
               class="rdm-btn-log"
               :disabled="run.status === 'running'"
               :title="run.status === 'running' ? 'Log not yet available while run is in progress' : 'View the full raw log'"
@@ -901,7 +1025,25 @@ function handleKeydown(e: KeyboardEvent) {
 .rdm-log-action {
   display: flex;
   justify-content: flex-end;
+  gap: var(--space-2);
   padding-top: var(--space-2);
+}
+.rdm-btn-resume {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-warning);
+  background: var(--badge-in-progress-bg);
+  color: var(--badge-in-progress-text);
+  cursor: pointer;
+}
+.rdm-btn-resume:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+.rdm-btn-resume:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 .rdm-btn-log {
   font-size: var(--text-sm);
