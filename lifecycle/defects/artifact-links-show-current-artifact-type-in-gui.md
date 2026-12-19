@@ -1,7 +1,7 @@
 ---
 title: Artifact view displays incorrect target types for outbound links
 type: defect
-status: in-development
+status: done
 lineage: artifact-links-show-current-artifact-type-in-gui
 created: "2026-12-19T15:23:18+10:00"
 priority: normal
@@ -14,6 +14,7 @@ labels:
 assignees:
     - role: frontend-developer
       who: agent
+parent: lifecycle/tests/cli-queue-and-agent-runs-6-test.md
 ---
 
 # Artifact view displays incorrect target types for outbound links
