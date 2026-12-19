@@ -4,6 +4,7 @@ package cliclient
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"io"
@@ -14,7 +15,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/coder/websocket"
 	"github.com/kaos-control/kaos-control/internal/config"
 )
 
@@ -437,5 +440,250 @@ func TestFormatters(t *testing.T) {
 	var parsed map[string]int
 	if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil || parsed["x"] != 1 {
 		t.Fatalf("unexpected JSON output: %q (err=%v)", buf.String(), err)
+	}
+}
+
+func TestDialWS_AuthHeadersAndOrigin(t *testing.T) {
+	const secretTok = "ws-secret-bearer-token-xyz"
+	var gotAuth, gotLocal, gotOrigin string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotLocal = r.Header.Get("X-Kaos-Local-User")
+		gotOrigin = r.Header.Get("Origin")
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			OriginPatterns: []string{"localhost", "127.0.0.1"},
+		})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		typ, msg, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_ = conn.Write(r.Context(), typ, msg)
+		_ = conn.Close(websocket.StatusNormalClosure, "done")
+	}))
+	defer srv.Close()
+
+	// Bearer token test.
+	c := NewWithBaseURL(srv.URL, AuthMode{Bearer: secretTok}, srv.Client())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, _, err := c.DialWS(ctx, "/api/p/demo/ws")
+	if err != nil {
+		t.Fatalf("DialWS bearer: %v", err)
+	}
+	if err := conn.Write(ctx, websocket.MessageText, []byte("hello")); err != nil {
+		t.Fatalf("ws write: %v", err)
+	}
+	_, msg, err := conn.Read(ctx)
+	if err != nil || string(msg) != "hello" {
+		t.Fatalf("ws echo: got (%q, %v), want (hello, nil)", string(msg), err)
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "")
+
+	if gotAuth != "Bearer "+secretTok || gotLocal != "" {
+		t.Errorf("bearer headers: auth=%q local=%q", gotAuth, gotLocal)
+	}
+	if gotOrigin != srv.URL {
+		t.Errorf("Origin = %q, want %q", gotOrigin, srv.URL)
+	}
+
+	// X-Kaos-Local-User test.
+	c2 := NewWithBaseURL(srv.URL, AuthMode{LocalEmail: "alice@example.com"}, srv.Client())
+	conn2, _, err := c2.DialWS(ctx, "/api/p/demo/ws")
+	if err != nil {
+		t.Fatalf("DialWS local user: %v", err)
+	}
+	_ = conn2.Close(websocket.StatusNormalClosure, "")
+	if gotAuth != "" || gotLocal != "alice@example.com" {
+		t.Errorf("local headers: auth=%q local=%q", gotAuth, gotLocal)
+	}
+
+	// Error case must never leak token.
+	cBad := NewWithBaseURL("http://127.0.0.1:1", AuthMode{Bearer: secretTok}, srv.Client())
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer shortCancel()
+	_, _, err = cBad.DialWS(shortCtx, "/ws")
+	if err == nil {
+		t.Fatal("expected error dialing unreachable port")
+	}
+	if strings.Contains(err.Error(), secretTok) {
+		t.Fatalf("DialWS error leaked bearer token: %v", err)
+	}
+}
+
+func TestDoSilentAndDecodeAPIError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/401":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":"unauthorized","message":"login required"}}`))
+		case "/403":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":"forbidden","message":"role required: product-owner"}}`))
+		case "/409":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"running","message":"cannot cancel a running job"}}`))
+		case "/404":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"no_log","message":"no log file for this run yet"}}`))
+		}
+	}))
+	defer srv.Close()
+
+	var stderr bytes.Buffer
+	c := NewWithBaseURL(srv.URL, AuthMode{LocalEmail: "a@b"}, srv.Client())
+	c.SetStderr(&stderr)
+
+	resp, code := c.DoSilent(http.MethodDelete, "/409", nil)
+	if code != ExitOpFailed || resp.StatusCode != http.StatusConflict {
+		t.Fatalf("409 DoSilent got (%d, status=%d)", code, resp.StatusCode)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("DoSilent unexpectedly wrote to stderr: %q", stderr.String())
+	}
+	errCode, errMsg := DecodeAPIError(resp.Body)
+	if errCode != "running" || errMsg != "cannot cancel a running job" {
+		t.Fatalf("DecodeAPIError got (%q, %q)", errCode, errMsg)
+	}
+
+	resp403, code403 := c.DoSilent(http.MethodPost, "/403", nil)
+	if code403 != ExitForbidden || stderr.Len() != 0 {
+		t.Fatalf("403 DoSilent got (%d, stderr=%q)", code403, stderr.String())
+	}
+	c.PrintError(resp403)
+	if !strings.Contains(stderr.String(), "role required: product-owner") {
+		t.Fatalf("PrintError missing message: %q", stderr.String())
+	}
+
+	stderr.Reset()
+	_, code401 := c.DoSilent(http.MethodGet, "/401", nil)
+	if code401 != ExitIdentityUnresolved || stderr.Len() != 0 {
+		t.Fatalf("401 DoSilent got (%d, stderr=%q)", code401, stderr.String())
+	}
+
+	resp404, code404 := c.DoSilent(http.MethodGet, "/404", nil)
+	if code404 != ExitOpFailed {
+		t.Fatalf("404 DoSilent got %d", code404)
+	}
+	c404, _ := DecodeAPIError(resp404.Body)
+	if c404 != "no_log" {
+		t.Fatalf("DecodeAPIError 404 code=%q, want no_log", c404)
+	}
+}
+
+func TestSelectProjectOptional(t *testing.T) {
+	tmp := t.TempDir()
+	regDir := filepath.Join(tmp, "projects")
+	p1 := filepath.Join(tmp, "alpha")
+	outside := filepath.Join(tmp, "outside")
+	writeTestProject(t, p1, "a@example.com", "a")
+	writeRegistryEntry(t, regDir, "alpha", p1)
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	appCfg := &config.App{ProjectsDir: regDir}
+	t.Setenv("KAOS_CONTROL_SERVER", "")
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	// Outside any project without --project -> (nil, nil, ExitOK).
+	if err := os.Chdir(outside); err != nil {
+		t.Fatal(err)
+	}
+	entry, proj, code := SelectProjectOptional(CommonFlags{}, appCfg)
+	if code != ExitOK || entry != nil || proj != nil {
+		t.Fatalf("outside cwd got (%v, %v, %d), want (nil, nil, ExitOK)", entry, proj, code)
+	}
+
+	// Explicit unknown --project -> strict ExitOpFailed.
+	_, _, code = SelectProjectOptional(CommonFlags{Project: "nonexistent"}, appCfg)
+	if code != ExitOpFailed {
+		t.Fatalf("unknown explicit --project got %d, want %d", code, ExitOpFailed)
+	}
+
+	// Inside registered project -> resolves entry and proj.
+	if err := os.Chdir(p1); err != nil {
+		t.Fatal(err)
+	}
+	entry, proj, code = SelectProjectOptional(CommonFlags{}, appCfg)
+	if code != ExitOK || entry == nil || entry.Name != "alpha" || proj == nil {
+		t.Fatalf("inside project got (%v, %v, %d)", entry, proj, code)
+	}
+}
+
+func TestAdditionalFormatters(t *testing.T) {
+	// FormatLocalTime
+	if got := FormatLocalTime(time.Time{}); got != "-" {
+		t.Errorf("FormatLocalTime(zero) = %q, want -", got)
+	}
+	sample := time.Date(2026, 12, 16, 8, 35, 10, 0, time.Local)
+	if got := FormatLocalTime(sample); got != "2026-12-16 08:35:10" {
+		t.Errorf("FormatLocalTime(sample) = %q, want 2026-12-16 08:35:10", got)
+	}
+
+	// FormatDuration
+	durCases := []struct {
+		in   time.Duration
+		want string
+	}{
+		{-5 * time.Second, "0s"},
+		{0, "0s"},
+		{500 * time.Millisecond, "0s"},
+		{42 * time.Second, "42s"},
+		{60 * time.Second, "1m"},
+		{84 * time.Second, "1m 24s"},
+		{3600 * time.Second, "1h"},
+		{3720 * time.Second, "1h 2m"},
+	}
+	for _, tc := range durCases {
+		if got := FormatDuration(tc.in); got != tc.want {
+			t.Errorf("FormatDuration(%v) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// FormatCostUSD
+	costCases := []struct {
+		in   float64
+		want string
+	}{
+		{0, "$0.00"},
+		{0.0001, "$0.00"},
+		{0.042, "$0.042"},
+		{0.999, "$0.999"},
+		{0.9999, "$1.00"},
+		{1.0, "$1.00"},
+		{1.25, "$1.25"},
+		{12.345, "$12.35"},
+		{-0.042, "-$0.042"},
+		{-1.25, "-$1.25"},
+	}
+	for _, tc := range costCases {
+		if got := FormatCostUSD(tc.in); got != tc.want {
+			t.Errorf("FormatCostUSD(%v) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// EscapeArtifactPath
+	pathCases := []struct {
+		in   string
+		want string
+	}{
+		{"lifecycle/ideas/foo.md", "lifecycle/ideas/foo.md"},
+		{"/lifecycle/requirements/Innovation Maker - Making Releases-1.md", "lifecycle/requirements/Innovation%20Maker%20-%20Making%20Releases-1.md"},
+		{"lifecycle/ideas/a#b%20c.md", "lifecycle/ideas/a%23b%2520c.md"},
+	}
+	for _, tc := range pathCases {
+		if got := EscapeArtifactPath(tc.in); got != tc.want {
+			t.Errorf("EscapeArtifactPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

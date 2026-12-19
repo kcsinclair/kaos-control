@@ -138,6 +138,14 @@ type apiErrorPayload struct {
 	AllowedTargets []string        `json:"allowed_targets"`
 }
 
+// DecodeAPIError extracts the structured error code and human-readable message
+// from a server JSON error payload (supporting both nested {"error":{"code","message"}}
+// and flat {"error":"...","message":"..."} shapes).
+func DecodeAPIError(data []byte) (code, msg string) {
+	code, msg, _, _ = decodeAPIError(data)
+	return code, msg
+}
+
 func decodeAPIError(data []byte) (code string, msg string, missing []string, allowed []string) {
 	var p apiErrorPayload
 	if err := json.Unmarshal(data, &p); err != nil {
@@ -170,13 +178,36 @@ func decodeAPIError(data []byte) (code string, msg string, missing []string, all
 	return code, msg, missing, allowed
 }
 
-// Do sends an HTTP request and maps status codes per FR-18:
+// Do sends an HTTP request, writes diagnostics to stderr on failure, and maps
+// status codes per FR-18:
 //   - 2xx → ExitOK (0)
 //   - 401 → ExitIdentityUnresolved (3)
 //   - 403 → ExitForbidden (4)
 //   - 409 with error.code == "gate_not_ready" → ExitForbidden (4)
 //   - other non-2xx → ExitOpFailed (1)
 func (c *Client) Do(method, path string, body any) (Response, int) {
+	return c.do(method, path, body, true)
+}
+
+// DoSilent sends an HTTP request and returns the raw Response and FR-18 exit
+// code without writing HTTP error responses to stderr, allowing callers to
+// inspect status codes / error codes and emit tailored hints. Transport and
+// request-encoding errors (StatusCode == 0) are still reported to stderr.
+func (c *Client) DoSilent(method, path string, body any) (Response, int) {
+	return c.do(method, path, body, false)
+}
+
+// PrintError writes the standard diagnostic message for a non-2xx Response to
+// stderr, matching Do's error formatting. It is a no-op when resp.StatusCode
+// is 0 (already reported as a transport error) or 2xx.
+func (c *Client) PrintError(resp Response) {
+	if resp.StatusCode == 0 || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		return
+	}
+	c.writeHTTPError(resp.StatusCode, resp.Body)
+}
+
+func (c *Client) do(method, path string, body any, printHTTPErrors bool) (Response, int) {
 	var bodyReader io.Reader
 	if body != nil {
 		switch v := body.(type) {
@@ -224,16 +255,39 @@ func (c *Client) Do(method, path string, body any) (Response, int) {
 		return out, ExitOK
 	}
 
+	code := mapHTTPErrorCode(resp.StatusCode, data)
+	if printHTTPErrors {
+		c.writeHTTPError(resp.StatusCode, data)
+	}
+	return out, code
+}
+
+func mapHTTPErrorCode(statusCode int, data []byte) int {
+	errCode, _, _, _ := decodeAPIError(data)
+	switch statusCode {
+	case http.StatusUnauthorized:
+		return ExitIdentityUnresolved
+	case http.StatusForbidden:
+		return ExitForbidden
+	case http.StatusConflict:
+		if errCode == "gate_not_ready" {
+			return ExitForbidden
+		}
+	}
+	return ExitOpFailed
+}
+
+func (c *Client) writeHTTPError(statusCode int, data []byte) {
 	errCode, errMsg, missing, allowed := decodeAPIError(data)
 
-	switch resp.StatusCode {
+	switch statusCode {
 	case http.StatusUnauthorized:
 		if errMsg != "" {
 			fmt.Fprintf(c.errOut(), "unauthorized: %s\n", errMsg)
 		} else {
 			fmt.Fprintln(c.errOut(), "unauthorized: identity not accepted by server")
 		}
-		return out, ExitIdentityUnresolved
+		return
 
 	case http.StatusForbidden:
 		if errMsg != "" {
@@ -244,7 +298,7 @@ func (c *Client) Do(method, path string, body any) (Response, int) {
 		if len(allowed) > 0 {
 			fmt.Fprintf(c.errOut(), "allowed targets: %s\n", strings.Join(allowed, ", "))
 		}
-		return out, ExitForbidden
+		return
 
 	case http.StatusConflict:
 		if errCode == "gate_not_ready" {
@@ -256,14 +310,13 @@ func (c *Client) Do(method, path string, body any) (Response, int) {
 			if len(missing) > 0 {
 				fmt.Fprintf(c.errOut(), "missing required plans: %s\n", strings.Join(missing, ", "))
 			}
-			return out, ExitForbidden
+			return
 		}
 	}
 
 	if errMsg != "" {
 		fmt.Fprintln(c.errOut(), errMsg)
 	} else {
-		fmt.Fprintf(c.errOut(), "server returned %d: %s\n", resp.StatusCode, strings.TrimSpace(string(data)))
+		fmt.Fprintf(c.errOut(), "server returned %d: %s\n", statusCode, strings.TrimSpace(string(data)))
 	}
-	return out, ExitOpFailed
 }

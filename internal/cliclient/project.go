@@ -272,3 +272,94 @@ func SelectProject(flags CommonFlags, appCfg *config.App) (*config.ProjectEntry,
 	}
 	return entry, proj, ExitOK
 }
+
+// SelectProjectOptional resolves the project when available without failing
+// outside a registered project directory. Used by app-level commands (such as
+// queue status/list/cancel/pause/resume):
+//   - If flags.Project != "", delegates strictly to SelectProject (exits 1 if unknown).
+//   - If flags.Project == "", attempts silent cwd / .kaos-control.yaml inference
+//     and returns (nil, nil, ExitOK) if cwd is outside any registered project or ambiguous.
+func SelectProjectOptional(flags CommonFlags, appCfg *config.App) (*config.ProjectEntry, *config.Project, int) {
+	if flags.Project != "" {
+		return SelectProject(flags, appCfg)
+	}
+
+	entries, fromRemote, err := loadProjectEntries(flags, appCfg)
+	if err != nil || len(entries) == 0 {
+		return nil, nil, ExitOK
+	}
+
+	findByName := func(name string) *config.ProjectEntry {
+		for _, e := range entries {
+			if e.Name == name {
+				return e
+			}
+		}
+		return nil
+	}
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, nil, ExitOK
+	}
+	cwd = evalPath(cwd)
+
+	var entry *config.ProjectEntry
+	if markerDir, markerName, found := findDotKaosControl(cwd); found {
+		if markerName != "" {
+			entry = findByName(markerName)
+			if entry == nil && !fromRemote && strings.TrimSpace(os.Getenv("KAOS_CONTROL_SERVER")) != "" {
+				if remote, rerr := fetchRemoteProjects(flags, appCfg); rerr == nil {
+					for _, e := range remote {
+						if e.Name == markerName {
+							entry = e
+							fromRemote = true
+							break
+						}
+					}
+				}
+			}
+		} else {
+			normMarker := evalPath(markerDir)
+			var matches []*config.ProjectEntry
+			for _, e := range entries {
+				if evalPath(e.Path) == normMarker {
+					matches = append(matches, e)
+				}
+			}
+			if len(matches) == 1 {
+				entry = matches[0]
+			}
+		}
+	}
+
+	if entry == nil {
+		var matches []*config.ProjectEntry
+		sep := string(filepath.Separator)
+		for _, e := range entries {
+			root := evalPath(e.Path)
+			if root == "" {
+				continue
+			}
+			if cwd == root || strings.HasPrefix(cwd+sep, root+sep) {
+				matches = append(matches, e)
+			}
+		}
+		if len(matches) == 1 {
+			entry = matches[0]
+		}
+	}
+
+	if entry == nil {
+		return nil, nil, ExitOK
+	}
+
+	proj, err := config.LoadProject(entry.Path)
+	if err != nil {
+		if fromRemote && errors.Is(err, os.ErrNotExist) {
+			return entry, nil, ExitOK
+		}
+		return entry, nil, ExitOK
+	}
+	return entry, proj, ExitOK
+}
