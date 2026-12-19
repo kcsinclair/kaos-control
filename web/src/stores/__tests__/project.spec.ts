@@ -67,4 +67,28 @@ describe('project store', () => {
     expect(store.directivesMigrationAvailable).toBe(false)
     expect(store.current?.name).toBe('kaos-control')
   })
+
+  it('populates projects cleanly with status ready, uninitialised, degraded, or omitted', async () => {
+    vi.mocked(listProjects).mockResolvedValue({
+      projects: [
+        makeSummary({ name: 'alpha', status: 'ready', initialised: true }),
+        makeSummary({ name: 'beta', status: 'uninitialised', initialised: false }),
+        makeSummary({ name: 'gamma', status: 'degraded', initialised: true }),
+        makeSummary({ name: 'legacy', initialised: true }),
+      ],
+    })
+    const store = useProjectStore()
+    await store.fetchProjects()
+
+    expect(store.projects).toHaveLength(4)
+    expect(store.projects.map((p) => [p.name, p.status])).toEqual([
+      ['alpha', 'ready'],
+      ['beta', 'uninitialised'],
+      ['gamma', 'degraded'],
+      ['legacy', undefined],
+    ])
+
+    store.setCurrent('gamma')
+    expect(store.current?.status).toBe('degraded')
+  })
 })
