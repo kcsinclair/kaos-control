@@ -1,7 +1,7 @@
 ---
 title: CLI Commands for Queue Management and Agent Runs
 type: requirement
-status: planning
+status: in-development
 lineage: cli-queue-and-agent-runs
 created: "2026-12-16T14:30:00Z"
 priority: normal
