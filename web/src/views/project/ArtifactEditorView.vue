@@ -21,6 +21,8 @@ import MarkdownEditor from '@/components/artifact/MarkdownEditor.vue'
 import LockBanner from '@/components/common/LockBanner.vue'
 import RunAgentDialog from '@/components/agent/RunAgentDialog.vue'
 import QueueWorkButton from '@/components/artifact/QueueWorkButton.vue'
+import ResumeAgentButton from '@/components/artifact/ResumeAgentButton.vue'
+import ArtifactMilestonePanel from '@/components/artifact/ArtifactMilestonePanel.vue'
 import TriageNowButton from '@/components/artifact/TriageNowButton.vue'
 import ResolveQuestionsModal from '@/components/artifact/ResolveQuestionsModal.vue'
 import PostResolutionPrompt from '@/components/artifact/PostResolutionPrompt.vue'
@@ -292,6 +294,19 @@ function onTriageStarted(_runId: string) {
   void agentsStore.fetchRunsByTargetPath(project.value, artifactPath.value)
 }
 
+function onManualMilestoneApproved(payload: { approved: string[] }) {
+  if (artifact.value) {
+    artifact.value = {
+      ...artifact.value,
+      frontmatter: {
+        ...artifact.value.frontmatter,
+        manual_milestones_approved: payload.approved,
+      },
+    }
+  }
+  store.invalidate(artifactPath.value)
+}
+
 watch(artifactPath, () => {
   showPostResolutionPrompt.value = false
   void load()
@@ -348,6 +363,7 @@ onMounted(async () => {
           >Request docs</button>
           <TriageNowButton :artifact="artifact" :project="project" @triage-started="onTriageStarted" />
           <QueueWorkButton :artifact="artifact" :project="project" />
+          <ResumeAgentButton :artifact="artifact" :project="project" />
           <button class="btn-ghost" @click="showRunAgent = true">Run Agent</button>
           <button
             class="btn-primary"
@@ -410,6 +426,11 @@ onMounted(async () => {
             @click="openResolveModal"
           >Resolve Questions</button>
         </div>
+        <ArtifactMilestonePanel
+          :artifact="artifact"
+          :project="project"
+          @manual-approved="onManualMilestoneApproved"
+        />
         <MarkdownPreview :source="artifact.body" :project="project" />
       </div>
       <FrontmatterPanel

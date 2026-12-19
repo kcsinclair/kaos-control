@@ -4,6 +4,7 @@
 import { computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { HelpCircle, AlertTriangle } from 'lucide-vue-next'
+import { formatMilestoneRange } from '@/lib/milestones'
 import type { ArtifactRow } from '@/types/api'
 
 const props = defineProps<{
@@ -47,6 +48,19 @@ const isBlockedOnQuestions = computed(() =>
     (a) => a.role === 'product-owner' && a.who === 'agent',
   ),
 )
+
+const partialMilestonePill = computed(() => {
+  if (props.artifact.status !== 'in-development') return null
+  const mp = props.artifact.milestone_progress
+  if (!mp || mp.completion_status !== 'partial') return null
+  const completedCount = mp.milestones_completed?.length ?? 0
+  const remaining = mp.milestones_remaining ?? []
+  const total = mp.milestones_total > 0 ? mp.milestones_total : completedCount + remaining.length
+  const label = total > 0 ? `${completedCount}/${total} milestones` : 'Partial Progress'
+  const remainingRange = formatMilestoneRange(remaining)
+  const title = remainingRange ? `Partial Progress — Remaining: ${remainingRange}` : 'Partial Progress'
+  return { label, title }
+})
 </script>
 
 <template>
@@ -97,6 +111,12 @@ const isBlockedOnQuestions = computed(() =>
           class="card-label"
         >{{ label }}</span>
       </template>
+
+      <span
+        v-if="partialMilestonePill"
+        class="card-partial-pill"
+        :title="partialMilestonePill.title"
+      >{{ partialMilestonePill.label }}</span>
 
       <span
         v-if="cardFields.includes('age')"
@@ -174,6 +194,18 @@ const isBlockedOnQuestions = computed(() =>
 .card-age {
   font-size: 10px;
   color: var(--color-text-muted);
+}
+.card-partial-pill {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--badge-in-progress-bg);
+  color: var(--badge-in-progress-text);
+  border: 1px solid var(--color-warning);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .card-open-questions-icon {
   color: #d97706;

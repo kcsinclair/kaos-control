@@ -10,6 +10,7 @@ import MarkdownPreview from './MarkdownPreview.vue'
 import TransitionDialog from './TransitionDialog.vue'
 import RunAgentDialog from '@/components/agent/RunAgentDialog.vue'
 import ArtifactRunHistory from './ArtifactRunHistory.vue'
+import ArtifactMilestonePanel from './ArtifactMilestonePanel.vue'
 import RunDetailModal from '@/components/agent/RunDetailModal.vue'
 import { useGraphTheme, edgeLabel } from '@/components/map/graphConstants'
 import { resolveEdgeTargets } from '@/lib/resolveEdges'
@@ -77,6 +78,19 @@ function onRunStarted() {
   showRunAgent.value = false
   void router.push(`/p/${props.project}/agents`)
   emit('close')
+}
+
+function onManualMilestoneApproved(payload: { approved: string[] }) {
+  if (detail.value) {
+    detail.value = {
+      ...detail.value,
+      frontmatter: {
+        ...detail.value.frontmatter,
+        manual_milestones_approved: payload.approved,
+      },
+    }
+  }
+  if (props.node) store.invalidate(props.node.id)
 }
 
 // Edges for the current node
@@ -226,11 +240,17 @@ const STATUS_TEXT: Record<string, string> = {
         <div class="modal-body">
           <div v-if="loading" class="state-msg">Loading…</div>
           <div v-else-if="error" class="state-msg error">{{ error }}</div>
-          <MarkdownPreview
-            v-else-if="detail"
-            :source="detail.body"
-            :project="project"
-          />
+          <template v-else-if="detail">
+            <ArtifactMilestonePanel
+              :artifact="detail"
+              :project="project"
+              @manual-approved="onManualMilestoneApproved"
+            />
+            <MarkdownPreview
+              :source="detail.body"
+              :project="project"
+            />
+          </template>
           <div v-else class="state-msg">No preview available.</div>
         </div>
 

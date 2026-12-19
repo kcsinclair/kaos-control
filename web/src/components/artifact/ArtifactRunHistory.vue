@@ -3,6 +3,7 @@
 <script setup lang="ts">
 import { computed, onMounted } from 'vue'
 import { useAgentsStore } from '@/stores/agents'
+import type { AgentRunRow } from '@/types/api'
 
 const props = defineProps<{
   project: string
@@ -14,6 +15,14 @@ const emit = defineEmits<{ 'select-run': [runId: string] }>()
 const store = useAgentsStore()
 
 const runs = computed(() => store.artifactRuns)
+
+function partialBadgeLabel(run: AgentRunRow): string | null {
+  if (run.completion_status !== 'partial') return null
+  const completed = run.milestones_completed?.length ?? 0
+  const remaining = run.milestones_remaining?.length ?? 0
+  const total = (run.milestones_total ?? 0) > 0 ? run.milestones_total! : completed + remaining
+  return total > 0 ? `Partial (${completed}/${total})` : 'Partial'
+}
 
 // Relative time for recent runs (< 24 hours), absolute for older ones.
 function formatTime(iso: string): string {
@@ -56,6 +65,11 @@ onMounted(() => {
           <span class="arh-run-id" aria-label="Run ID">{{ run.run_id.slice(0, 8) }}</span>
           <span class="arh-agent">{{ run.agent_name }}</span>
           <span class="arh-time cell-muted">{{ formatTime(run.started_at) }}</span>
+          <span
+            v-if="partialBadgeLabel(run)"
+            class="arh-partial-badge"
+            title="Run ended with remaining milestones"
+          >{{ partialBadgeLabel(run) }}</span>
           <span
             class="arh-status status-chip"
             :data-status="run.status"
@@ -156,6 +170,18 @@ details[open] .arh-summary::before { transform: rotate(90deg); }
   color: var(--color-text-muted);
 }
 .arh-status { flex-shrink: 0; }
+.arh-partial-badge {
+  flex-shrink: 0;
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--badge-in-progress-bg);
+  color: var(--badge-in-progress-text);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 
 /* Status chip — matches AgentsRunsView */
 .status-chip {
