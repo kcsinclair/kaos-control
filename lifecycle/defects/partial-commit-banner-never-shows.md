@@ -1,7 +1,7 @@
 ---
 title: '"Awaiting operator decision" banner never shows: job ID compared with run ID'
 type: defect
-status: in-development
+status: done
 lineage: partial-commit-banner-never-shows
 created: "2026-12-18T07:37:39+10:00"
 priority: high
@@ -15,6 +15,7 @@ related_to:
 assignees:
     - role: frontend-developer
       who: agent
+parent: lifecycle/tests/cli-artifacts-and-project-tools-6-test.md
 ---
 
 # "Awaiting operator decision" banner never shows: job ID compared with run ID

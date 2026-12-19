@@ -1,7 +1,7 @@
 ---
 title: 'Partial-commit check holds every rate-limited run that commits per milestone, or that anyone else committed during'
 type: defect
-status: in-development
+status: done
 lineage: partial-commit-check-too-broad
 created: "2026-12-18T07:37:39+10:00"
 priority: high
@@ -16,6 +16,7 @@ related_to:
 assignees:
     - role: backend-developer
       who: agent
+parent: lifecycle/tests/cli-artifacts-and-project-tools-6-test.md
 ---
 
 # Partial-commit check holds every rate-limited run that commits per milestone, or that anyone else committed during

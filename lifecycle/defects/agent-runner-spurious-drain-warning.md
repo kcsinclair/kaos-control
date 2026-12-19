@@ -1,7 +1,7 @@
 ---
 title: "\"stdout readers did not drain within grace\" warns on every run over 5 seconds"
 type: defect
-status: in-development
+status: done
 lineage: agent-runner-spurious-drain-warning
 created: "2026-08-25T12:10:00+10:00"
 priority: low
@@ -15,6 +15,7 @@ release: KC-Release6
 assignees:
     - role: backend-developer
       who: agent
+parent: lifecycle/tests/cli-artifacts-and-project-tools-6-test.md
 ---
 
 # "stdout readers did not drain within grace" warns on every run over 5 seconds

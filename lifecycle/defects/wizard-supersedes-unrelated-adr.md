@@ -1,7 +1,7 @@
 ---
 title: Architecture Wizard supersedes an unrelated pre-existing ADR on retrofit
 type: defect
-status: in-development
+status: done
 lineage: wizard-supersedes-unrelated-adr
 created: "2026-08-21T11:20:00+10:00"
 priority: high
@@ -14,6 +14,7 @@ release: KC-Release6
 assignees:
     - role: backend-developer
       who: agent
+parent: lifecycle/tests/cli-artifacts-and-project-tools-6-test.md
 ---
 
 # Architecture Wizard supersedes an unrelated pre-existing ADR on retrofit

@@ -1,7 +1,7 @@
 ---
 title: 'An "awaiting operator decision" hold has no resume or dismiss action and is never cleared'
 type: defect
-status: in-development
+status: done
 lineage: awaiting-decision-hold-cannot-be-cleared
 created: "2026-12-18T07:37:39+10:00"
 priority: medium
@@ -15,6 +15,7 @@ related_to:
 assignees:
     - role: backend-developer
       who: agent
+parent: lifecycle/tests/cli-artifacts-and-project-tools-6-test.md
 ---
 
 # An "awaiting operator decision" hold has no resume or dismiss action and is never cleared
