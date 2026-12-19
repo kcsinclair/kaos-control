@@ -1,7 +1,7 @@
 ---
 title: "make lint clean-baseline check fails in lint-go due to govulncheck findings"
 type: defect
-status: in-development
+status: done
 lineage: cli-artifacts-and-project-tools
 parent: lifecycle/tests/cli-artifacts-and-project-tools-6-test.md
 labels: [defect]
