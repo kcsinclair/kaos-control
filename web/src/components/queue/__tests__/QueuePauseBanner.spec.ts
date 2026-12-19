@@ -73,6 +73,31 @@ describe('QueuePauseBanner — switch provider & resume', () => {
     queue.snapshot.pause_reason = 'manual'
 
     const wrapper = mount(QueuePauseBanner)
+    expect(wrapper.text()).toContain('Manually paused')
+    const btn = wrapper.findAll('button').find((b) => b.text().includes('Switch Provider & Resume'))
+    expect(btn).toBeFalsy()
+  })
+
+  it('displays custom CLI pause reasons without showing the provider-switch button', () => {
+    setManagerRole()
+    const queue = pausedForRateLimit()
+    queue.snapshot.pause_reason = 'Deploying DB migration'
+
+    const wrapper = mount(QueuePauseBanner)
+    expect(wrapper.find('.pause-reason').text()).toBe('Manually paused: Deploying DB migration')
+    const btn = wrapper.findAll('button').find((b) => b.text().includes('Switch Provider & Resume'))
+    expect(btn).toBeFalsy()
+    expect(wrapper.find('.btn-resume').exists()).toBe(true)
+  })
+
+  it('falls back to "Paused" when pause_reason is null or blank', () => {
+    setManagerRole()
+    const queue = useQueueStore()
+    queue.snapshot.paused = true
+    queue.snapshot.pause_reason = null
+
+    const wrapper = mount(QueuePauseBanner)
+    expect(wrapper.find('.pause-reason').text()).toBe('Paused')
     const btn = wrapper.findAll('button').find((b) => b.text().includes('Switch Provider & Resume'))
     expect(btn).toBeFalsy()
   })

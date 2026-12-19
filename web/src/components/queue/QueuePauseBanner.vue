@@ -41,6 +41,8 @@ const pauseReasonLabel = computed(() => {
   if (r === 'rate_limit') return 'Rate limit reached'
   if (r === 'insufficient_credits') return 'Provider account out of credit'
   if (r === 'manual') return 'Manually paused'
+  const trimmed = r?.trim()
+  if (trimmed) return `Manually paused: ${trimmed}`
   return 'Paused'
 })
 
