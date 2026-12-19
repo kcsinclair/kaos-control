@@ -114,3 +114,5 @@ All tests execute hermetically with `CGO_ENABLED=0`, temporary SQLite databases,
 | `tests/web/ResumeAgentButton.test.ts` | One-click enqueue with generated `resume_prompt`, role-based disabled state, queued-badge deduplication, hidden when no remaining milestones, approver-only manual milestone check-off calling `approveManualMilestone` |
 | `tests/web/AgentConfigForm.dod.test.ts` | Loads and saves `definition_of_done` fields while preserving unrelated agent config keys |
 | `tests/web/ReportsView.dod.test.ts` | `SummaryTiles` partial run rate + zero-run dash, `PerModelTable` sortable `Partial runs`/`Partial %` columns + CSV export, `PerAgentTable` per-agent partial rates, auto-continued counts, and sorting |
+| `tests/web/SummaryTiles.test.ts` | Updated existing tile count and label assertions for the new `Partial run rate` summary tile (7 tiles) |
+| `tests/web/PerModelTable.test.ts` | Updated existing sort-toggle assertion to click the accessible `button.th-sort-btn` inside `th.sortable-th` |

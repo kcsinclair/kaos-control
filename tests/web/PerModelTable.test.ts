@@ -73,20 +73,22 @@ describe('PerModelTable', () => {
     const wrapper = mount(PerModelTable, { props: { rows } })
     await flushPromises()
 
-    // Find the "Total cost" header.
+    // Find the "Total cost" header and its sortable button.
     const ths = wrapper.findAll('th.sortable-th')
     const costTh = ths.find((th) => th.text().includes('Total cost'))
     expect(costTh).toBeDefined()
+    const costBtn = costTh!.find('button.th-sort-btn')
+    expect(costBtn.exists()).toBe(true)
 
     // Initially sorted desc by total cost.
     expect(costTh!.attributes('aria-sort')).toBe('descending')
 
     // First click on the same column → toggles to ascending.
-    await costTh!.trigger('click')
+    await costBtn.trigger('click')
     expect(costTh!.attributes('aria-sort')).toBe('ascending')
 
     // Second click → back to descending.
-    await costTh!.trigger('click')
+    await costBtn.trigger('click')
     expect(costTh!.attributes('aria-sort')).toBe('descending')
   })
 

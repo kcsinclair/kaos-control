@@ -42,19 +42,20 @@ beforeEach(() => {
 })
 
 describe('SummaryTiles', () => {
-  it('renders 6 .dash-tile elements with correct label names', async () => {
+  it('renders 7 .dash-tile elements with correct label names', async () => {
     const wrapper = mount(SummaryTiles, {
       props: { summary: makeSummary() },
     })
     await flushPromises()
 
     const tiles = wrapper.findAll('.dash-tile')
-    expect(tiles).toHaveLength(6)
+    expect(tiles).toHaveLength(7)
 
     // Check expected label texts are present somewhere in the component.
     const text = wrapper.text()
     expect(text).toContain('Total runs')
     expect(text).toContain('Success rate')
+    expect(text).toContain('Partial run rate')
     expect(text).toContain('Total cost')
     expect(text).toContain('Mean output tokens/s')
     expect(text).toContain('Mean TTFT')
