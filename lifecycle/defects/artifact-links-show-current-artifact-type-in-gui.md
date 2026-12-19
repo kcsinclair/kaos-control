@@ -1,7 +1,7 @@
 ---
 title: Artifact view displays incorrect target types for outbound links
 type: defect
-status: approved
+status: in-development
 lineage: artifact-links-show-current-artifact-type-in-gui
 created: "2026-12-19T15:23:18+10:00"
 priority: normal
