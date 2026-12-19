@@ -17,6 +17,7 @@ import (
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/renderer/html"
 	"go.abhg.dev/goldmark/frontmatter"
+	"gopkg.in/yaml.v3"
 )
 
 // KnownTypes is the allowed vocabulary for the type field.
@@ -110,10 +111,12 @@ type Frontmatter struct {
 	// groups by it (e.g. "Architecture", "Agents", "Workflow").
 	Function       string     `yaml:"function,omitempty"     json:"function,omitempty"`
 	Description    string     `yaml:"description,omitempty"  json:"description,omitempty"`
-	RiceReach      *float64   `yaml:"rice_reach,omitempty"      json:"rice_reach,omitempty"`
-	RiceImpact     *float64   `yaml:"rice_impact,omitempty"     json:"rice_impact,omitempty"`
-	RiceConfidence *float64   `yaml:"rice_confidence,omitempty" json:"rice_confidence,omitempty"`
-	RiceEffort     *float64   `yaml:"rice_effort,omitempty"     json:"rice_effort,omitempty"`
+	RiceReach                *float64   `yaml:"rice_reach,omitempty"      json:"rice_reach,omitempty"`
+	RiceImpact               *float64   `yaml:"rice_impact,omitempty"     json:"rice_impact,omitempty"`
+	RiceConfidence           *float64   `yaml:"rice_confidence,omitempty" json:"rice_confidence,omitempty"`
+	RiceEffort               *float64   `yaml:"rice_effort,omitempty"     json:"rice_effort,omitempty"`
+	ManualMilestones         []string   `yaml:"manual_milestones,omitempty" json:"manual_milestones,omitempty"`
+	ManualMilestonesApproved []string   `yaml:"manual_milestones_approved,omitempty" json:"manual_milestones_approved,omitempty"`
 }
 
 // Assignee is a role/who binding from the assignees field.
@@ -309,6 +312,119 @@ func RemoveFrontmatterListItem(raw []byte, key, item string) ([]byte, bool) {
 		return raw, false
 	}
 	return []byte("---" + strings.Join(out, "\n") + s[fmEnd:]), true
+}
+
+// AddFrontmatterListValue appends value to the YAML list under key in the
+// frontmatter of raw without disturbing other frontmatter fields or the
+// document body. If value is already present (exact match after YAML scalar
+// decoding), it returns (raw, false, nil) idempotently. Supports absent keys,
+// block sequences, empty/null keys, and inline flow sequences ([a, b]).
+func AddFrontmatterListValue(raw []byte, key, value string) ([]byte, bool, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return raw, false, fmt.Errorf("frontmatter list value must not be empty")
+	}
+	s := string(raw)
+	if !strings.HasPrefix(s, "---") {
+		return raw, false, fmt.Errorf("missing YAML frontmatter opening fence")
+	}
+	closeIdx := strings.Index(s[3:], "\n---")
+	if closeIdx < 0 {
+		return raw, false, fmt.Errorf("missing YAML frontmatter closing fence")
+	}
+	fmEnd := 3 + closeIdx
+	fmSection := s[3:fmEnd]
+
+	// Validate existing frontmatter is parseable YAML and check if value already exists.
+	var fmMap map[string]any
+	if err := yaml.Unmarshal([]byte(fmSection), &fmMap); err != nil {
+		return raw, false, fmt.Errorf("invalid YAML frontmatter: %w", err)
+	}
+	if existing, ok := fmMap[key]; ok && existing != nil {
+		switch seq := existing.(type) {
+		case []any:
+			for _, item := range seq {
+				if fmt.Sprint(item) == value {
+					return raw, false, nil
+				}
+			}
+		case string:
+			if seq == value {
+				return raw, false, nil
+			}
+		}
+	}
+
+	formattedVal := formatYAMLScalar(value)
+	lines := strings.Split(fmSection, "\n")
+	keyPrefixRe := regexp.MustCompile(`^` + regexp.QuoteMeta(key) + `:(.*)$`)
+
+	for i, ln := range lines {
+		m := keyPrefixRe.FindStringSubmatch(ln)
+		if m == nil {
+			continue
+		}
+		rest := strings.TrimSpace(m[1])
+		// Case 1: inline sequence, e.g. `key: [a, b]` or `key: []`
+		if strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]") {
+			inner := strings.TrimSpace(rest[1 : len(rest)-1])
+			var newLine string
+			if inner == "" {
+				newLine = key + ": [" + formattedVal + "]"
+			} else {
+				newLine = key + ": [" + inner + ", " + formattedVal + "]"
+			}
+			lines[i] = newLine
+			return []byte("---" + strings.Join(lines, "\n") + s[fmEnd:]), true, nil
+		}
+		// Case 2: empty, null, or block sequence following this line.
+		if rest == "null" || rest == "~" {
+			lines[i] = key + ":"
+		}
+		indent := "  "
+		insertAt := i + 1
+		for insertAt < len(lines) {
+			next := lines[insertAt]
+			trimmed := strings.TrimLeft(next, " \t")
+			if trimmed == "" {
+				break
+			}
+			if strings.HasPrefix(trimmed, "-") && (len(next) > len(trimmed) || strings.HasPrefix(next, "-")) {
+				if len(next) > len(trimmed) {
+					indent = next[:len(next)-len(trimmed)]
+				} else {
+					indent = ""
+				}
+				insertAt++
+				continue
+			}
+			break
+		}
+		newLines := make([]string, 0, len(lines)+1)
+		newLines = append(newLines, lines[:insertAt]...)
+		newLines = append(newLines, indent+"- "+formattedVal)
+		newLines = append(newLines, lines[insertAt:]...)
+		return []byte("---" + strings.Join(newLines, "\n") + s[fmEnd:]), true, nil
+	}
+
+	// Case 3: key absent — append block sequence at end of frontmatter.
+	newFm := fmSection + "\n" + key + ":\n  - " + formattedVal
+	return []byte("---" + newFm + s[fmEnd:]), true, nil
+}
+
+// formatYAMLScalar renders a single YAML scalar cleanly (unquoted for plain safe
+// tokens like milestone IDs, YAML-quoted otherwise).
+var safeYAMLTokenRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+func formatYAMLScalar(s string) string {
+	if safeYAMLTokenRe.MatchString(s) {
+		return s
+	}
+	b, err := yaml.Marshal(s)
+	if err != nil {
+		return strconv.Quote(s)
+	}
+	return strings.TrimSpace(string(b))
 }
 
 // openQuestionSentinels are placeholder section contents that mean "there are

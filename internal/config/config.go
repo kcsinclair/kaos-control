@@ -675,6 +675,67 @@ type AgentConfig struct {
 	// MCP tools beyond the FR-23 default set (e.g. "set_status:approved",
 	// "queue_work", "create_idea").
 	MCPAllowedTools []string `yaml:"mcp_allowed_tools,omitempty" json:"mcp_allowed_tools,omitempty"`
+
+	// DefinitionOfDone overrides the project-level Definition of Done policy
+	// for this agent (milestone commit verification, completion marker, auto-continue).
+	DefinitionOfDone *DefinitionOfDoneConfig `yaml:"definition_of_done,omitempty" json:"definition_of_done,omitempty"`
+}
+
+// DefinitionOfDoneConfig holds optional project- or agent-scoped Definition of Done
+// settings. Nil fields inherit from the enclosing scope (or defaults).
+type DefinitionOfDoneConfig struct {
+	Milestones       *bool `yaml:"milestones,omitempty" json:"milestones,omitempty"`
+	CompletionMarker *bool `yaml:"completion_marker,omitempty" json:"completion_marker,omitempty"`
+	MaxAutoContinues *int  `yaml:"max_auto_continues,omitempty" json:"max_auto_continues,omitempty"`
+}
+
+// ResolvedDefinitionOfDone is the fully resolved Definition of Done policy for
+// a specific agent run after applying per-agent overrides over project defaults.
+type ResolvedDefinitionOfDone struct {
+	Configured       bool `json:"configured"`
+	Milestones       bool `json:"milestones"`
+	CompletionMarker bool `json:"completion_marker"`
+	MaxAutoContinues int  `json:"max_auto_continues"`
+}
+
+// EffectiveDefinitionOfDone resolves per-agent overrides over project defaults.
+// Defaults when unspecified: Milestones=true, CompletionMarker=true, MaxAutoContinues=0.
+// Configured is true whenever either the project or agent explicitly declares a
+// definition_of_done block.
+func EffectiveDefinitionOfDone(proj *Project, ag AgentConfig) ResolvedDefinitionOfDone {
+	res := ResolvedDefinitionOfDone{
+		Milestones:       true,
+		CompletionMarker: true,
+		MaxAutoContinues: 0,
+	}
+	if proj != nil && proj.DefinitionOfDone != nil {
+		res.Configured = true
+		if proj.DefinitionOfDone.Milestones != nil {
+			res.Milestones = *proj.DefinitionOfDone.Milestones
+		}
+		if proj.DefinitionOfDone.CompletionMarker != nil {
+			res.CompletionMarker = *proj.DefinitionOfDone.CompletionMarker
+		}
+		if proj.DefinitionOfDone.MaxAutoContinues != nil {
+			res.MaxAutoContinues = *proj.DefinitionOfDone.MaxAutoContinues
+		}
+	}
+	if ag.DefinitionOfDone != nil {
+		res.Configured = true
+		if ag.DefinitionOfDone.Milestones != nil {
+			res.Milestones = *ag.DefinitionOfDone.Milestones
+		}
+		if ag.DefinitionOfDone.CompletionMarker != nil {
+			res.CompletionMarker = *ag.DefinitionOfDone.CompletionMarker
+		}
+		if ag.DefinitionOfDone.MaxAutoContinues != nil {
+			res.MaxAutoContinues = *ag.DefinitionOfDone.MaxAutoContinues
+		}
+	}
+	if res.MaxAutoContinues < 0 {
+		res.MaxAutoContinues = 0
+	}
+	return res
 }
 
 // agentConfigRaw is used internally to unmarshal AgentConfig and accept both
@@ -708,7 +769,8 @@ type agentConfigRaw struct {
 	FallbackModel      string            `yaml:"fallback_model,omitempty" json:"fallback_model,omitempty"`
 	PrimaryProvider    string            `yaml:"primary_provider,omitempty" json:"primary_provider,omitempty"`
 	PrimaryModel       string            `yaml:"primary_model,omitempty" json:"primary_model,omitempty"`
-	MCPAllowedTools    []string          `yaml:"mcp_allowed_tools,omitempty" json:"mcp_allowed_tools,omitempty"`
+	MCPAllowedTools    []string                `yaml:"mcp_allowed_tools,omitempty" json:"mcp_allowed_tools,omitempty"`
+	DefinitionOfDone   *DefinitionOfDoneConfig `yaml:"definition_of_done,omitempty" json:"definition_of_done,omitempty"`
 }
 
 // UnmarshalYAML implements yaml.Unmarshaler so that AgentConfig accepts both
@@ -746,6 +808,7 @@ func (a *AgentConfig) UnmarshalYAML(value *yaml.Node) error {
 	a.PrimaryProvider = raw.PrimaryProvider
 	a.PrimaryModel = raw.PrimaryModel
 	a.MCPAllowedTools = raw.MCPAllowedTools
+	a.DefinitionOfDone = raw.DefinitionOfDone
 
 	// Merge "role" and "roles" entries, preserving order and deduplicating.
 	seen := make(map[string]bool)
@@ -887,6 +950,9 @@ type Project struct {
 	Switchover SwitchoverConfig `yaml:"switchover,omitempty" json:"switchover,omitempty"`
 	// ProviderTemplates is a catalog of named multi-agent provider presets.
 	ProviderTemplates []ProviderTemplate `yaml:"provider_templates,omitempty" json:"provider_templates,omitempty"`
+
+	// DefinitionOfDone is the project-level Definition of Done verification policy.
+	DefinitionOfDone *DefinitionOfDoneConfig `yaml:"definition_of_done,omitempty" json:"definition_of_done,omitempty"`
 
 	// RepairNotes records the generation-template self-repairs applied by
 	// ValidateAndRepair when this config was loaded. Not persisted to disk.
@@ -1500,6 +1566,12 @@ func validateProject(cfg *Project) error {
 				return fmt.Errorf("project config: agent %q has fallback_provider but missing fallback_model", a.Name)
 			}
 		}
+		if a.DefinitionOfDone != nil && a.DefinitionOfDone.MaxAutoContinues != nil && *a.DefinitionOfDone.MaxAutoContinues < 0 {
+			return fmt.Errorf("project config: agent %q definition_of_done.max_auto_continues must be >= 0, got %d", a.Name, *a.DefinitionOfDone.MaxAutoContinues)
+		}
+	}
+	if cfg.DefinitionOfDone != nil && cfg.DefinitionOfDone.MaxAutoContinues != nil && *cfg.DefinitionOfDone.MaxAutoContinues < 0 {
+		return fmt.Errorf("project config: definition_of_done.max_auto_continues must be >= 0, got %d", *cfg.DefinitionOfDone.MaxAutoContinues)
 	}
 	for _, kind := range cfg.ProviderFailover.SwitchOnKinds {
 		if !validSwitchOnKinds[kind] {

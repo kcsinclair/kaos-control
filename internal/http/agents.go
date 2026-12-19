@@ -61,7 +61,8 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		PrimaryProvider   string            `json:"primary_provider,omitempty"`
 		PrimaryModel      string            `json:"primary_model,omitempty"`
 		IsFailover        bool              `json:"is_failover,omitempty"`
-		MCPAllowedTools   []string          `json:"mcp_allowed_tools,omitempty"`
+		MCPAllowedTools   []string                       `json:"mcp_allowed_tools,omitempty"`
+		DefinitionOfDone  *config.DefinitionOfDoneConfig `json:"definition_of_done,omitempty"`
 	}
 	var out []agentSummary
 	for _, ag := range p.Agents.Agents() {
@@ -129,6 +130,7 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 			PrimaryModel:      ag.PrimaryModel,
 			IsFailover:        ag.PrimaryProvider != "",
 			MCPAllowedTools:   ag.MCPAllowedTools,
+			DefinitionOfDone:  ag.DefinitionOfDone,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"agents": out})
