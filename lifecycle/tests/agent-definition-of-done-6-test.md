@@ -1,7 +1,7 @@
 ---
 title: "Tests: Agent Definition of Done"
 type: test
-status: approved
+status: in-qa
 lineage: agent-definition-of-done
 parent: lifecycle/test-plans/agent-definition-of-done-5-test.md
 created: "2026-12-19T09:26:00Z"
