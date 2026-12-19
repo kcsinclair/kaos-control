@@ -1,7 +1,7 @@
 ---
 title: CLI Commands for Queue Management and Agent Runs — Test Plan
 type: plan-test
-status: draft
+status: approved
 lineage: cli-queue-and-agent-runs
 parent: lifecycle/requirements/cli-queue-and-agent-runs-2.md
 created: "2026-12-18T23:05:00Z"
