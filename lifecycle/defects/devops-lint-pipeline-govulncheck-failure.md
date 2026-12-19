@@ -1,7 +1,7 @@
 ---
 title: "DevOps test-lint pipeline fails in lint-go due to govulncheck findings"
 type: defect
-status: approved
+status: in-development
 lineage: cli-artifacts-and-project-tools
 parent: lifecycle/tests/cli-artifacts-and-project-tools-6-test.md
 labels: [defect]
