@@ -12,6 +12,7 @@ import {
   XCircle,
   Bug,
   GitCommit,
+  Wrench,
   Activity,
 } from 'lucide-vue-next'
 import type { Component } from 'vue'
@@ -33,6 +34,7 @@ function iconForType(type: string): Component {
     agent_failed: XCircle,
     defect_raised: Bug,
     git_committed: GitCommit,
+    mcp_tool_call: Wrench,
   }
   return map[type] ?? Activity
 }
@@ -57,12 +59,13 @@ const relativeTime = computed(() => {
 
 const navigationTarget = computed(() => {
   if (props.event.artifact_path) {
-    return `/p/${props.project}/artifacts/${props.event.artifact_path}`
+    const cleanPath = props.event.artifact_path.replace(/^\/+/, '')
+    return `/p/${props.project}/artifacts/${cleanPath}`
   }
   if (props.event.run_id) {
     return `/p/${props.project}/agents`
   }
-  return router.currentRoute.value.fullPath
+  return router.currentRoute.value?.fullPath || `/p/${props.project}/feed`
 })
 </script>
 

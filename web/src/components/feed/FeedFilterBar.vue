@@ -9,6 +9,7 @@ import {
   XCircle,
   Bug,
   GitCommit,
+  Wrench,
 } from 'lucide-vue-next'
 import type { Component } from 'vue'
 
@@ -34,6 +35,7 @@ const CHIPS: FilterChip[] = [
   { type: 'agent_failed',      label: 'Agent Failed',  icon: XCircle },
   { type: 'defect_raised',     label: 'Defects',       icon: Bug },
   { type: 'git_committed',     label: 'Commits',       icon: GitCommit },
+  { type: 'mcp_tool_call',     label: 'MCP',           icon: Wrench },
 ]
 
 function toggle(type: string, active: boolean) {
@@ -51,7 +53,7 @@ function toggle(type: string, active: boolean) {
       :aria-pressed="activeTypes.has(chip.type)"
       @click="toggle(chip.type, activeTypes.has(chip.type))"
     >
-      <component :is="chip.icon" :size="14" />
+      <component :is="chip.icon" :size="14" aria-hidden="true" />
       <span>{{ chip.label }}</span>
     </button>
   </div>

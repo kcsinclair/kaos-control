@@ -146,3 +146,184 @@ describe('agents store — agy (gemini-cli) progress event formatting', () => {
     expect(store.progressLines.get('run-1')).toEqual(['▸ session started'])
   })
 })
+
+// Frontend plan: lifecycle/frontend-plans/mcp-interface-4-fe.md
+// FE-2 & FE-3 — live milestone updates via agent.milestone_update WS events.
+describe('agents store — agent.milestone_update handling', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('updates matching run, milestoneProgressByRun, and progressLines', () => {
+    const store = useAgentsStore()
+    store.runs = [
+      {
+        run_id: 'run-mcp-1',
+        agent_name: 'backend-developer',
+        role: 'backend-developer',
+        target_path: 'lifecycle/backend-plans/mcp-interface-3-be.md',
+        started_at: '2026-12-19T01:00:00Z',
+        status: 'running',
+        stderr_tail: '',
+        artifacts_produced: [],
+      },
+    ]
+
+    store.onWsEvent('agent.milestone_update', {
+      run_id: 'run-mcp-1',
+      agent: 'backend-developer',
+      target_path: 'lifecycle/backend-plans/mcp-interface-3-be.md',
+      milestone: 'BE-3',
+      next: 'BE-4',
+      note: 'All 9 read tools implemented',
+      milestones_total: 6,
+      milestones_completed: ['BE-1', 'BE-2', 'BE-3'],
+      milestones_remaining: ['BE-4', 'BE-5', 'BE-6'],
+      timestamp: '2026-12-19T01:10:00Z',
+    })
+
+    expect(store.runs[0].milestones_total).toBe(6)
+    expect(store.runs[0].milestones_completed).toEqual(['BE-1', 'BE-2', 'BE-3'])
+    expect(store.runs[0].milestones_remaining).toEqual(['BE-4', 'BE-5', 'BE-6'])
+    expect(store.runs[0].milestone_reports).toEqual([
+      {
+        milestone: 'BE-3',
+        next: 'BE-4',
+        note: 'All 9 read tools implemented',
+        timestamp: '2026-12-19T01:10:00Z',
+      },
+    ])
+
+    const snap = store.milestonesForRun('run-mcp-1')
+    expect(snap).not.toBeNull()
+    expect(snap?.milestone).toBe('BE-3')
+    expect(snap?.milestones_completed).toEqual(['BE-1', 'BE-2', 'BE-3'])
+    expect(store.milestoneProgressByRun.get('run-mcp-1')).toEqual(snap)
+
+    expect(store.progressLines.get('run-mcp-1')).toEqual([
+      '✓ milestone BE-3 completed (next: BE-4) — All 9 read tools implemented',
+    ])
+  })
+
+  it('deduplicates repeated milestone IDs across events and enforces the 200-line progress cap', () => {
+    const store = useAgentsStore()
+    store.runs = [
+      {
+        run_id: 'run-dup',
+        agent_name: 'frontend-developer',
+        role: 'frontend-developer',
+        target_path: 'lifecycle/frontend-plans/mcp-interface-4-fe.md',
+        started_at: '2026-12-19T01:00:00Z',
+        status: 'running',
+        stderr_tail: '',
+        artifacts_produced: [],
+        milestones_completed: ['FE-1'],
+        milestones_remaining: ['FE-2', 'FE-3'],
+      },
+    ]
+
+    store.onWsEvent('agent.milestone_update', {
+      run_id: 'run-dup',
+      agent: 'frontend-developer',
+      milestone: 'FE-1',
+      note: 'first report',
+      milestones_total: 3,
+      milestones_completed: ['FE-1', 'FE-1'],
+      milestones_remaining: ['FE-1', 'FE-2', 'FE-3'],
+      timestamp: '2026-12-19T01:05:00Z',
+    })
+    store.onWsEvent('agent.milestone_update', {
+      run_id: 'run-dup',
+      agent: 'frontend-developer',
+      milestone: 'FE-1',
+      note: 'updated report',
+      milestones_total: 3,
+      milestones_completed: ['FE-1'],
+      milestones_remaining: ['FE-2', 'FE-3'],
+      timestamp: '2026-12-19T01:06:00Z',
+    })
+
+    expect(store.runs[0].milestones_completed).toEqual(['FE-1'])
+    expect(store.runs[0].milestones_remaining).toEqual(['FE-2', 'FE-3'])
+    expect(store.runs[0].milestone_reports).toHaveLength(1)
+    expect(store.runs[0].milestone_reports?.[0].note).toBe('updated report')
+
+    // Pre-fill 199 lines and verify ring cap stays at 200.
+    store.progressLines.set('run-cap', Array.from({ length: 199 }, (_, i) => `line ${i}`))
+    store.onWsEvent('agent.milestone_update', {
+      run_id: 'run-cap',
+      agent: 'frontend-developer',
+      milestone: 'FE-1',
+      milestones_completed: ['FE-1'],
+      timestamp: '2026-12-19T01:07:00Z',
+    })
+    store.onWsEvent('agent.milestone_update', {
+      run_id: 'run-cap',
+      agent: 'frontend-developer',
+      milestone: 'FE-2',
+      milestones_completed: ['FE-1', 'FE-2'],
+      timestamp: '2026-12-19T01:08:00Z',
+    })
+    const lines = store.progressLines.get('run-cap')!
+    expect(lines).toHaveLength(200)
+    expect(lines[lines.length - 1]).toBe('✓ milestone FE-2 completed')
+  })
+
+  it('stores snapshot in milestoneProgressByRun even when run is not yet in runs[]', () => {
+    const store = useAgentsStore()
+    store.onWsEvent('agent.milestone_update', {
+      run_id: 'run-unloaded',
+      agent: 'backend-developer',
+      milestone: 'BE-1',
+      milestones_total: 4,
+      milestones_completed: ['BE-1'],
+      milestones_remaining: ['BE-2', 'BE-3', 'BE-4'],
+      timestamp: '2026-12-19T01:00:00Z',
+    })
+
+    expect(store.runs).toHaveLength(0)
+    expect(store.milestonesForRun('run-unloaded')?.milestones_completed).toEqual(['BE-1'])
+    expect(store.milestonesForRun('run-unloaded')?.milestones_total).toBe(4)
+  })
+
+  it('preserves milestone fields when agent.finished arrives without overwriting with undefined', () => {
+    const store = useAgentsStore()
+    store.runs = [
+      {
+        run_id: 'run-fin',
+        agent_name: 'backend-developer',
+        role: 'backend-developer',
+        target_path: 'lifecycle/backend-plans/mcp-interface-3-be.md',
+        started_at: '2026-12-19T01:00:00Z',
+        status: 'running',
+        stderr_tail: '',
+        artifacts_produced: [],
+      },
+    ]
+
+    store.onWsEvent('agent.milestone_update', {
+      run_id: 'run-fin',
+      agent: 'backend-developer',
+      milestone: 'BE-1',
+      note: 'done',
+      milestones_total: 2,
+      milestones_completed: ['BE-1'],
+      milestones_remaining: ['BE-2'],
+      timestamp: '2026-12-19T01:05:00Z',
+    })
+
+    // Terminal event without milestone fields must preserve existing milestone state.
+    store.onWsEvent('agent.finished', {
+      run_id: 'run-fin',
+      status: 'done',
+      artifacts: ['internal/mcp/server.go'],
+    })
+
+    expect(store.runs[0].status).toBe('done')
+    expect(store.runs[0].milestones_total).toBe(2)
+    expect(store.runs[0].milestones_completed).toEqual(['BE-1'])
+    expect(store.runs[0].milestones_remaining).toEqual(['BE-2'])
+    expect(store.runs[0].milestone_reports).toHaveLength(1)
+    expect(store.milestonesForRun('run-fin')?.milestones_completed).toEqual(['BE-1'])
+  })
+})
