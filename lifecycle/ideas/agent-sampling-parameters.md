@@ -1,7 +1,7 @@
 ---
 title: Per-Agent Sampling Parameters (temperature, top_p, max_tokens, …)
 type: idea
-status: draft
+status: approved
 lineage: agent-sampling-parameters
 created: "2026-11-26T10:00:00+10:00"
 priority: normal
@@ -9,6 +9,7 @@ labels:
     - feature
     - open-provider-support
     - agents
+release: KC-Release6
 ---
 
 # Per-Agent Sampling Parameters (temperature, top_p, max_tokens, …)
