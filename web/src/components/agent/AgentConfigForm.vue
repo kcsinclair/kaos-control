@@ -3,7 +3,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue'
 import { useProvidersStore } from '@/stores/providers'
-import type { AgentSummary } from '@/types/api'
+import type { AgentSummary, DefinitionOfDoneConfig } from '@/types/api'
 
 // The shape the form emits — mirrors the YAML agent config fields.
 export interface AgentFormData {
@@ -20,6 +20,7 @@ export interface AgentFormData {
   prompt_templates: Record<string, string>
   fallback_provider?: string
   fallback_model?: string
+  definition_of_done?: DefinitionOfDoneConfig
 }
 
 const props = defineProps<{
@@ -53,6 +54,25 @@ const gitIdentityName = ref(props.initial?.git_identity?.name ?? '')
 const gitIdentityEmail = ref(props.initial?.git_identity?.email ?? '')
 const fallbackProvider = ref(props.initial?.fallback_provider ?? '')
 const fallbackModel = ref(props.initial?.fallback_model ?? '')
+
+// Definition of Done configuration (collapsible; collapsed by default unless configured on the agent)
+const hasInitialDod = Boolean(props.initial?.definition_of_done)
+const dodConfigured = ref<boolean>(hasInitialDod)
+const dodMilestones = ref<boolean>(props.initial?.definition_of_done?.milestones ?? true)
+const dodCompletionMarker = ref<boolean>(props.initial?.definition_of_done?.completion_marker ?? true)
+const dodMaxAutoContinues = ref<number>(props.initial?.definition_of_done?.max_auto_continues ?? 0)
+
+function markDodConfigured() {
+  dodConfigured.value = true
+}
+
+function resetDodDefaults() {
+  dodConfigured.value = false
+  dodMilestones.value = true
+  dodCompletionMarker.value = true
+  dodMaxAutoContinues.value = 0
+  delete errors.value.dodMaxAutoContinues
+}
 
 // Prompt templates: one labelled textarea per role, so multi-role template
 // maps (e.g. idea-capture's 3 templates) round-trip losslessly instead of
@@ -145,12 +165,29 @@ function validate(): boolean {
       e.fallbackProvider = 'Fallback provider must differ from the primary provider.'
     if (!fallbackModel.value.trim()) e.fallbackModel = 'Fallback model is required when a fallback provider is set.'
   }
+  if (
+    typeof dodMaxAutoContinues.value !== 'number' ||
+    Number.isNaN(dodMaxAutoContinues.value) ||
+    !Number.isInteger(dodMaxAutoContinues.value) ||
+    dodMaxAutoContinues.value < 0
+  ) {
+    e.dodMaxAutoContinues = 'Max auto-continues must be a non-negative integer (0–10).'
+  } else if (dodMaxAutoContinues.value > 10) {
+    e.dodMaxAutoContinues = 'Max auto-continues cannot exceed 10.'
+  }
   errors.value = e
   return Object.keys(e).length === 0
 }
 
 function handleSubmit() {
   if (!validate()) return
+  const definitionOfDone: DefinitionOfDoneConfig | undefined = dodConfigured.value
+    ? {
+        milestones: dodMilestones.value,
+        completion_marker: dodCompletionMarker.value,
+        max_auto_continues: dodMaxAutoContinues.value,
+      }
+    : undefined
   emit('submit', {
     name: name.value.trim(),
     roles: selectedRoles.value,
@@ -168,6 +205,7 @@ function handleSubmit() {
     fallback_provider: fallbackProvider.value || undefined,
     fallback_model: fallbackProvider.value ? fallbackModel.value.trim() : undefined,
     prompt_templates: collectPromptTemplates(),
+    definition_of_done: definitionOfDone,
   })
 }
 
@@ -407,6 +445,67 @@ function toggleRole(role: string) {
       </div>
     </div>
 
+    <!-- Definition of Done (collapsible; collapsed unless configured) -->
+    <details class="acf-details" :open="hasInitialDod">
+      <summary class="acf-details-summary">
+        <span class="acf-details-title">Definition of Done</span>
+        <span class="acf-optional">
+          {{ dodConfigured ? '(customised)' : '(inherits project defaults)' }}
+        </span>
+      </summary>
+      <div class="acf-details-body">
+        <label class="acf-checkbox-label" for="acf-dod-milestones">
+          <input
+            id="acf-dod-milestones"
+            v-model="dodMilestones"
+            type="checkbox"
+            @change="markDodConfigured"
+          />
+          <span>Verify plan milestones against git commits</span>
+        </label>
+
+        <label class="acf-checkbox-label" for="acf-dod-marker">
+          <input
+            id="acf-dod-marker"
+            v-model="dodCompletionMarker"
+            type="checkbox"
+            @change="markDodConfigured"
+          />
+          <span>Require <code>KAOS-STATUS:</code> completion marker</span>
+        </label>
+
+        <div class="acf-field">
+          <label class="acf-label" for="acf-dod-max-continues">
+            Max auto-continues
+            <span class="acf-optional">(0 = disabled, max 10)</span>
+          </label>
+          <input
+            id="acf-dod-max-continues"
+            v-model.number="dodMaxAutoContinues"
+            class="acf-input acf-input--short"
+            :class="{ 'acf-input--error': errors.dodMaxAutoContinues }"
+            type="number"
+            min="0"
+            max="10"
+            step="1"
+            @input="markDodConfigured"
+          />
+          <p v-if="errors.dodMaxAutoContinues" class="acf-error">{{ errors.dodMaxAutoContinues }}</p>
+          <p class="acf-hint">
+            Automatically re-queues partial runs up to this limit. Protected by a zero-progress
+            loop guard: if a continuation produces zero new commits and advances zero milestones,
+            auto-continue aborts immediately.
+          </p>
+        </div>
+
+        <div v-if="dodConfigured" class="acf-dod-reset-row">
+          <button type="button" class="acf-prompt-remove" @click="resetDodDefaults">
+            Reset to project defaults
+          </button>
+        </div>
+      </div>
+    </details>
+
     <!-- Allowed write paths -->
     <div class="acf-field">
       <label class="acf-label" for="acf-paths">
@@ -524,6 +623,57 @@ function toggleRole(role: string) {
   padding: var(--space-3);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
+}
+.acf-details {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  padding: var(--space-3);
+}
+.acf-details-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  cursor: pointer;
+  user-select: none;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--color-text);
+}
+.acf-details-summary::-webkit-details-marker {
+  display: none;
+}
+.acf-details-summary::before {
+  content: '▸';
+  font-size: 11px;
+  color: var(--color-text-muted);
+  display: inline-block;
+  transition: rotate 0.15s ease;
+}
+.acf-details[open] > .acf-details-summary::before {
+  rotate: 90deg;
+}
+.acf-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+}
+.acf-checkbox-label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--color-text);
+  cursor: pointer;
+}
+.acf-checkbox-label code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+.acf-dod-reset-row {
+  display: flex;
+  justify-content: flex-start;
 }
 .acf-label {
   font-size: var(--text-sm);

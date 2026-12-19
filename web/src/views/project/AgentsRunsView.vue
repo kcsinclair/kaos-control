@@ -170,6 +170,12 @@ async function handleAgentFormSubmit(data: AgentFormData) {
       delete entry.fallback_model
     }
 
+    if (data.definition_of_done && Object.keys(data.definition_of_done).length > 0) {
+      entry.definition_of_done = { ...data.definition_of_done }
+    } else {
+      delete entry.definition_of_done
+    }
+
     if (idx >= 0) {
       agents[idx] = entry
     } else {
