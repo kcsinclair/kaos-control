@@ -1,7 +1,7 @@
 ---
 title: Model Context Protocol (MCP) Interface for kaos-control
 type: requirement
-status: approved
+status: done
 lineage: mcp-interface
 created: "2026-12-16T14:00:00Z"
 priority: high
